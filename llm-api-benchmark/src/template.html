@@ -1,0 +1,788 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LLM API 性能测试台</title>
+  <style>
+/*__INLINE_CSS__*/
+  </style>
+</head>
+<body>
+  <script>
+    (() => {
+      const STORAGE_KEY = "llm-api-benchmark-settings-v1";
+      let themeMode = "system";
+
+      try {
+        const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+        if (saved && (saved.themeMode === "light" || saved.themeMode === "dark" || saved.themeMode === "system")) {
+          themeMode = saved.themeMode;
+        }
+      } catch (error) {
+        themeMode = "system";
+      }
+
+      const resolvedTheme = themeMode === "system"
+        ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
+        : themeMode;
+
+      document.documentElement.dataset.theme = resolvedTheme;
+      document.documentElement.style.colorScheme = resolvedTheme;
+      document.body.dataset.theme = resolvedTheme;
+    })();
+  </script>
+  <div class="app-shell">
+    <section class="panel mobile-access-banner" id="mobile-access-banner" hidden></section>
+    <section class="panel hero">
+      <button class="lang-toggle-floating" id="language-toggle" type="button" aria-label="Language: Auto" title="Language: Auto. Click to cycle through English, Chinese, and Auto.">Auto</button>
+      <button class="theme-toggle-floating" id="theme-toggle" type="button" aria-label="切换外观模式" title="外观模式：跟随系统。点击依次切换为暗黑、明亮、跟随系统。">
+        <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="4.2"></circle>
+          <path d="M12 2.5v2.2"></path>
+          <path d="M12 19.3v2.2"></path>
+          <path d="M4.9 4.9l1.6 1.6"></path>
+          <path d="M17.5 17.5l1.6 1.6"></path>
+          <path d="M2.5 12h2.2"></path>
+          <path d="M19.3 12h2.2"></path>
+          <path d="M4.9 19.1l1.6-1.6"></path>
+          <path d="M17.5 6.5l1.6-1.6"></path>
+        </svg>
+        <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M20 14.2a8.5 8.5 0 1 1-10.2-10 7.1 7.1 0 0 0 10.2 10z"></path>
+        </svg>
+      </button>
+      <div>
+        <h1 data-i18n="heroTitle">通用大模型 API 性能测试台</h1>
+        <p data-i18n-html="heroSubtitle">
+          面向 OpenAI 兼容接口与 Ollama Native 的单页基准工具。直接在常见浏览器打开即可使用，支持自动列模型、
+          输入长度阶梯测试、多并发 serving case、流式 TTFT 计时、JSON 报告 A/B 对比、CSV 导出与截图导出。
+        </p>
+        <div class="hero-badges">
+          <span data-i18n="badgeSingleFile">单文件 HTML</span>
+          <span data-i18n="badgeStreamingTtft">流式 TTFT 计时</span>
+          <span data-i18n="badgeServingCase">Serving Case 聚合</span>
+          <span data-i18n="badgeBaselineCompare">JSON A/B 对比</span>
+          <span data-i18n="badgeSnapshot">截图导出</span>
+          <span data-i18n="badgeCsv">CSV 导出</span>
+        </div>
+      </div>
+      <div class="hero-side">
+        <div>
+          <h2 data-i18n="metricDefTitle">计量口径</h2>
+          <p data-i18n-html="metricDefDesc">
+            以 vLLM / SGLang 的 <code>bench_serving</code> 风格为目标：按 case 汇总 request throughput、output throughput、
+            total token throughput、TTFT、TPOT 和端到端时延，强调客户端可感知性能与严谨可比性。
+          </p>
+        </div>
+        <div class="stats-strip">
+          <span data-i18n="stripLen">默认长度: 256 → 16K</span>
+          <span data-i18n="stripConc">默认并发: 1 / 2 / 4</span>
+          <span data-i18n="stripRounds">默认轮数: 2</span>
+        </div>
+        <div class="mini-note" id="environment-hint">
+          若浏览器报跨域或混合内容错误，请确认 API 已放开 CORS，或把本页与 API 放在同源静态服务下访问。
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-title">
+        <div>
+          <h2 data-i18n="setupTitle">测试配置</h2>
+          <p data-i18n="setupDesc">连接信息、长度计划、并发计划和高级请求参数都在这一页内完成。</p>
+        </div>
+        <div class="tag-list">
+          <span data-i18n-html="tagOpenaiDefault">OpenAI 兼容默认 <code>/v1/chat/completions</code></span>
+          <span data-i18n-html="tagModelsDefault">模型列表默认 <code>/v1/models</code>，Ollama 预设为 <code>/api/tags</code></span>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="form-grid">
+          <section class="subpanel">
+            <div>
+              <h3 data-i18n="connTitle">连接与模型</h3>
+              <p class="hint" data-i18n-html="connDesc">输入服务器地址后可自动拉取模型列表。若模型接口不可用，仍可手动填写模型名继续测试。</p>
+            </div>
+            <div class="field-grid connection-grid">
+              <div class="field span-6">
+                <label for="base-url" data-i18n="labelBaseUrl">服务器地址</label>
+                <input id="base-url" type="text" placeholder="http://example.server:8080">
+                <p class="hint" data-i18n-html="hintBaseUrl">支持裸地址和反向代理路径前缀，未写协议时自动补 <code>http://</code>。</p>
+              </div>
+              <div class="field span-6">
+                <label for="endpoint-profile" data-i18n="labelEndpointProfile">接口预设</label>
+                <select id="endpoint-profile">
+                  <option value="openai" data-i18n="optOpenai">OpenAI Compatible</option>
+                  <option value="ollama_native" data-i18n="optOllama">Ollama Native</option>
+                  <option value="custom" data-i18n="optCustom">自定义</option>
+                </select>
+                <p class="hint" data-i18n-html="hintEndpointProfile">vLLM / SGLang 通常使用 OpenAI Compatible；Ollama Native 会切到 <code>/api/chat</code> 与 <code>/api/tags</code>。</p>
+              </div>
+              <div class="field span-6">
+                <label for="completion-endpoint" data-i18n="labelCompletionEndpoint">生成接口</label>
+                <input id="completion-endpoint" type="text" placeholder="/v1/chat/completions">
+                <p class="hint" data-i18n-html="hintCompletionEndpoint">OpenAI 兼容默认 <code>/v1/chat/completions</code>；Ollama Native 使用 <code>/api/chat</code>。</p>
+              </div>
+              <div class="field span-6">
+                <label for="models-endpoint" data-i18n="labelModelsEndpoint">Models 接口</label>
+                <div class="field-row">
+                  <input id="models-endpoint" type="text" placeholder="/v1/models">
+                  <button class="btn btn-secondary" id="refresh-models" type="button" data-i18n="btnRefreshModels">刷新模型</button>
+                </div>
+                <p class="hint" data-i18n-html="hintModelsEndpoint">大多数兼容服务可直接使用 <code>/v1/models</code>。</p>
+              </div>
+              <div class="field span-6">
+                <label for="selected-model" data-i18n="labelSelectedModel">模型下拉</label>
+                <select id="selected-model">
+                  <option value="">请先加载模型列表</option>
+                </select>
+                <p class="hint model-status-row">
+                  <span id="model-status">等待输入服务器地址。</span>
+                  <span class="model-context-size" id="model-context-size"></span>
+                </p>
+              </div>
+              <div class="field span-6">
+                <label for="manual-model" data-i18n="labelManualModel">手动模型名</label>
+                <input id="manual-model" type="text" placeholder="模型接口不可用时可手动填写" data-i18n-placeholder="phManualModel">
+                <p class="hint" data-i18n-html="hintManualModel">若此处填写，测试时优先使用该模型名。</p>
+              </div>
+              <div class="field span-6">
+                <label for="api-key">API Key</label>
+                <input id="api-key" type="password" placeholder="sk-..." autocomplete="off">
+                <label class="inline-checkbox">
+                  <input id="remember-api-key" type="checkbox">
+                  <span data-i18n="labelRememberApiKey">在本地浏览器记住 API Key（默认仅存本次会话内存，公网页面建议关闭）</span>
+                </label>
+                <p class="hint" data-i18n-html="hintApiKey">默认以 <code>Authorization: Bearer ...</code> 发送。</p>
+              </div>
+              <div class="field span-6">
+                <label for="request-timeout" data-i18n="labelRequestTimeout">请求超时（秒）</label>
+                <input id="request-timeout" type="number" min="1" step="1" value="180">
+                <p class="hint" data-i18n-html="hintRequestTimeout">包含长输入和大并发，默认给 180 秒。</p>
+              </div>
+              <div class="field span-6">
+                <label for="batch-gap" data-i18n="labelBatchGap">批次间隔（秒）</label>
+                <input id="batch-gap" type="number" min="0" step="0.1" value="0.3">
+                <p class="hint" data-i18n-html="hintBatchGap">用于缓和服务器抖动，默认 0.3 秒。</p>
+              </div>
+            </div>
+          </section>
+
+          <section class="subpanel">
+            <div>
+              <h3 data-i18n="planTitle">测试计划</h3>
+              <p class="hint" data-i18n-html="planDesc">每个输入长度 × 并发组合都会先预生成 Prompt，再执行可选 warmup 和可配置重复轮数；<code>Request Rate=0</code> 时按并发压满，>0 时按固定到达速率发起。</p>
+            </div>
+            <div class="field-grid plan-primary-grid">
+              <div class="field span-4 field-tight">
+                <label for="start-tokens" data-i18n="labelStartTokens">起始输入长度</label>
+                <input id="start-tokens" type="number" min="1" step="1" value="256">
+              </div>
+              <div class="field span-4 field-tight">
+                <label for="growth-factor" data-i18n="labelGrowthFactor">增长倍率</label>
+                <input id="growth-factor" type="number" min="1.1" step="0.1" value="2">
+              </div>
+              <div class="field span-4">
+                <label for="max-tokens" data-i18n="labelMaxTokens">最大输入长度</label>
+                <div class="compact-inline-field">
+                  <div class="field-row">
+                    <select id="max-tokens-preset">
+                      <option value="4096">4K</option>
+                      <option value="8192">8K</option>
+                      <option value="16384" selected>16K</option>
+                      <option value="32768">32K</option>
+                      <option value="65536">64K</option>
+                      <option value="131072">128K</option>
+                      <option value="262144">256K</option>
+                      <option value="custom" data-i18n="optCustom">自定义</option>
+                    </select>
+                    <input id="max-tokens" type="number" min="1" step="1" value="16384">
+                  </div>
+                  <p class="hint" data-i18n-html="hintPresetInput">左侧快速选择常用档位，右侧可继续手动修改为任意整数。</p>
+                </div>
+              </div>
+            </div>
+            <div class="field-grid plan-secondary-grid">
+              <div class="field span-4 plan-compact-input">
+                <label for="concurrency-list" data-i18n="labelConcurrencyList">并发数量列表</label>
+                <input id="concurrency-list" type="text" value="1,2,4" placeholder="1,2,4">
+                <p class="hint" data-i18n-html="hintConcurrencyList">逗号分隔，自动去重并升序处理。<code>1</code> 表示单线程，<code>2,4</code> 表示只跑 2 和 4 并发。</p>
+              </div>
+              <div class="field span-4 plan-compact-input">
+                <label for="repeat-rounds" data-i18n="labelRepeatRounds">重复轮数</label>
+                <input id="repeat-rounds" type="number" min="1" step="1" value="2">
+                <p class="hint" data-i18n-html="hintRepeatRounds">同一输入长度 × 并发 case 重复测量的轮数；主表聚合展示，明细 CSV 保留每轮数据。</p>
+              </div>
+              <div class="field span-4">
+                <label for="target-output" data-i18n="labelTargetOutput">目标输出长度</label>
+                <div class="compact-inline-field">
+                  <div class="field-row">
+                    <select id="target-output-preset">
+                      <option value="512" selected>0.5K</option>
+                      <option value="1024">1K</option>
+                      <option value="2048">2K</option>
+                      <option value="4096">4K</option>
+                      <option value="8192">8K</option>
+                      <option value="custom" data-i18n="optCustom">自定义</option>
+                    </select>
+                    <input id="target-output" type="number" min="1" step="1" value="512">
+                  </div>
+                  <p class="hint" data-i18n-html="hintPresetInput">左侧快速选择常用档位，右侧可继续手动修改为任意整数。</p>
+                </div>
+              </div>
+            </div>
+            <div class="preview-box">
+              <div class="preview-stats">
+                <div class="preview-card">
+                  <small data-i18n="previewLengths">长度档位</small>
+                  <strong id="preview-length-count">0</strong>
+                </div>
+                <div class="preview-card">
+                  <small data-i18n="previewSingle">单线程 Case</small>
+                  <strong id="preview-single-count">0</strong>
+                </div>
+                <div class="preview-card">
+                  <small data-i18n="previewParallel">并发 Case</small>
+                  <strong id="preview-parallel-count">0</strong>
+                </div>
+                <div class="preview-card">
+                  <small data-i18n="previewRequests">预计总请求数</small>
+                  <strong id="preview-request-count">0</strong>
+                </div>
+              </div>
+              <div class="hint" id="preview-sequence">长度序列预览：-</div>
+              <div class="hint" id="preview-concurrency">并发计划预览：-</div>
+              <div class="mini-note" id="context-budget-status">上下文预算预检：等待模型信息。</div>
+              <div class="mini-note tone-warning" id="http1-concurrency-warning" hidden></div>
+            </div>
+            <details class="disclosure">
+              <summary>
+                <span data-i18n="advSummaryTitle">提示词与高级选项</span>
+                <span class="hint" data-i18n="advSummaryHint">默认折叠；包含负载模式、ignore_eos、每轮请求数、思考控制、防缓存、warmup、请求速率与附加参数</span>
+              </summary>
+              <div class="content">
+                <div>
+                  <h3 data-i18n="advTitle">提示词与高级选项</h3>
+                  <p class="hint" data-i18n-html="advDesc">默认使用低重复自然英文词表以真实评估 MTP / 投机解码性能，并按框架自动处理 <code>ignore_eos</code> 与 Ollama <code>num_ctx</code>。也可按需调整每轮请求数、到达速率或自定义请求体。</p>
+                </div>
+                <div class="field-grid">
+                  <div class="field span-6">
+                    <label for="system-prompt" data-i18n="labelSystemPrompt">系统提示</label>
+                    <textarea id="system-prompt" class="small" placeholder="可留空。" data-i18n-placeholder="phOptional"></textarea>
+                  </div>
+                  <div class="field span-6">
+                    <label for="prompt-prefix" data-i18n="labelPromptPrefix">用户提示前缀</label>
+                    <textarea id="prompt-prefix" class="small" placeholder="可留空，默认使用 benchmark 说明。" data-i18n-placeholder="phPromptPrefix"></textarea>
+                  </div>
+                </div>
+                <div class="field-grid">
+                  <div class="field span-4">
+                    <label for="prompt-mode" data-i18n="labelPromptMode">Prompt 负载模式</label>
+                    <select id="prompt-mode">
+                      <option value="realistic" data-i18n="optPromptRealistic">低重复自然文本（推荐，适合 MTP/投机解码）</option>
+                      <option value="fixed_word" data-i18n="optPromptFixed">固定重复词（兼容旧版）</option>
+                    </select>
+                  </div>
+                  <div class="field span-4">
+                    <label for="ignore-eos-mode" data-i18n="labelIgnoreEos">忽略 EOS（ignore_eos）</label>
+                    <select id="ignore-eos-mode">
+                      <option value="auto" data-i18n="optIgnoreEosAuto">自动（vLLM / SGLang 开启）</option>
+                      <option value="on" data-i18n="optOn">开启</option>
+                      <option value="off" data-i18n="optOff">关闭</option>
+                    </select>
+                    <p class="hint" data-i18n-html="hintIgnoreEos">强制生成至目标输出长度，避免模型提前 EOS 导致输出偏差；服务端不支持时自动回退。</p>
+                  </div>
+                  <div class="field span-4">
+                    <label for="requests-per-round" data-i18n="labelRequestsPerRound">每轮请求数（0 = 自动）</label>
+                    <input id="requests-per-round" type="number" min="0" step="1" value="0">
+                    <p class="hint" data-i18n-html="hintRequestsPerRound"><code>0</code> 表示等于并发数；设大于并发数（如 <code>16</code>/<code>32</code>）可进入 continuous batching 稳态并提升 P95 置信度。</p>
+                  </div>
+                  <div class="field span-4">
+                    <label for="reasoning-mode" data-i18n="labelReasoningMode">思考控制</label>
+                    <select id="reasoning-mode">
+                      <option value="auto_off" data-i18n="optAutoOff">自动关闭（推荐）</option>
+                      <option value="inherit" data-i18n="optInherit">不干预服务端默认</option>
+                    </select>
+                  </div>
+                  <div class="field span-4">
+                    <label for="cache-bust-mode" data-i18n="labelCacheBustMode">前缀缓存规避</label>
+                    <select id="cache-bust-mode">
+                      <option value="on" data-i18n="optOnRecommended">开启（推荐）</option>
+                      <option value="off" data-i18n="optOff">关闭</option>
+                    </select>
+                  </div>
+                  <div class="field span-4">
+                    <label for="temperature">Temperature</label>
+                    <input id="temperature" type="number" min="0" max="2" step="0.1" value="0">
+                  </div>
+                  <div class="field span-4">
+                    <label for="strict-comparable" data-i18n="labelStrictComparable">严格可比模式</label>
+                    <select id="strict-comparable">
+                      <option value="on" data-i18n="optOnRecommended">开启（推荐）</option>
+                      <option value="off" data-i18n="optOff">关闭</option>
+                    </select>
+                  </div>
+                  <div class="field span-4">
+                    <label for="max-token-field" data-i18n="labelMaxTokenField">输出上限字段</label>
+                    <select id="max-token-field">
+                      <option value="max_tokens">max_tokens</option>
+                      <option value="max_completion_tokens">max_completion_tokens</option>
+                    </select>
+                  </div>
+                  <div class="field span-4">
+                    <label for="auto-load-models" data-i18n="labelAutoLoadModels">模型自动刷新</label>
+                    <select id="auto-load-models">
+                      <option value="true" data-i18n="optOn">开启</option>
+                      <option value="false" data-i18n="optOff">关闭</option>
+                    </select>
+                  </div>
+                  <div class="field span-4">
+                    <label for="warmup-requests" data-i18n="labelWarmupRequests">Warmup 请求数</label>
+                    <input id="warmup-requests" type="number" min="0" step="1" value="0">
+                    <p class="hint" data-i18n-html="hintWarmupRequests">预热请求不计入结果，但会更新服务端缓存与调度状态。默认 <code>0</code>，更适合无缓存基线测试。</p>
+                  </div>
+                  <div class="field span-4">
+                    <label for="request-rate" data-i18n="labelRequestRate">Request Rate（req/s）</label>
+                    <input id="request-rate" type="number" min="0" step="0.1" value="0">
+                    <p class="hint" data-i18n-html="hintRequestRate"><code>0</code> 表示尽快打满并发；大于 0 时按固定到达速率发起请求。</p>
+                  </div>
+                  <div class="field span-4">
+                    <label for="auto-retry-mode" data-i18n="labelAutoRetry">瞬时错误自动重试</label>
+                    <select id="auto-retry-mode">
+                      <option value="off" data-i18n="optRetryOff">关闭（推荐，避免退避污染吞吐）</option>
+                      <option value="on" data-i18n="optRetryOn">开启（仅对 429/5xx/超时重试）</option>
+                    </select>
+                  </div>
+                  <div class="field span-6">
+                    <label for="extra-headers" data-i18n="labelExtraHeaders">附加请求 Header（JSON）</label>
+                    <textarea id="extra-headers" placeholder='{"X-Request-ID":"bench-demo"}'></textarea>
+                  </div>
+                  <div class="field span-6">
+                    <label for="extra-body" data-i18n="labelExtraBody">附加请求 JSON</label>
+                    <textarea id="extra-body" placeholder='{"top_p":1,"stream_options":{"include_usage":true}}'></textarea>
+                  </div>
+                </div>
+                <div class="mini-note" id="reasoning-detect-status">
+                  思考控制状态：等待模型识别。
+                </div>
+                <div class="mini-note" id="cache-bust-status">
+                  前缀缓存规避状态：等待配置。
+                </div>
+                <div class="mini-note" id="strict-comparable-note" data-i18n-html="strictComparableNote">
+                  严格可比模式要求：<code>Temperature=0</code>、思考控制=自动关闭、服务端返回流式 token，并提供准确输入/输出 token usage。
+                </div>
+                <div class="mini-note" id="advanced-body-note" data-i18n-html="advancedBodyNote">
+                  核心字段 <code>model</code>、<code>messages</code>、<code>stream</code> 和输出 token 上限会由工具最终覆盖，避免附加 JSON 误把测试逻辑改坏。
+                </div>
+              </div>
+            </details>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-title">
+        <div>
+          <h2 data-i18n="hwTitle">硬件与运行环境</h2>
+          <p data-i18n-html="hwDesc">自动识别当前浏览器所在机器可见的 CPU / 内存总量 / GPU / 系统信息；内存代际与频率、GPU 互联属性、推理框架与服务端关键特性可手动补充或修正。</p>
+        </div>
+        <div class="toolbar-actions">
+          <button class="btn btn-secondary btn-compact" id="detect-hardware" type="button" data-i18n="btnDetectHardware">自动识别</button>
+        </div>
+      </div>
+      <div class="panel-body hardware-panel-body">
+        <div class="capability-board" id="capability-board">
+          <div class="capability-board-head">
+            <div>
+              <small data-i18n="capTitle">服务端能力</small>
+              <strong id="capability-status">等待探测</strong>
+            </div>
+            <div class="capability-board-actions">
+              <button class="btn btn-secondary btn-compact" id="detect-capabilities" type="button" data-i18n="btnDetectCapabilities">探测服务端</button>
+            </div>
+          </div>
+          <div class="capability-tags" id="capability-tags"></div>
+          <div class="capability-details" id="capability-details"></div>
+          <div class="capability-notes" id="capability-notes" data-i18n="capDefaultNotes">探测失败不会阻塞测试；无法确认的能力会降级为未知，并保留手动 Feature 标注。</div>
+        </div>
+        <div class="field-grid">
+          <div class="field span-6">
+            <label for="system-info" data-i18n="labelSystemInfo">系统 / 浏览器</label>
+            <input id="system-info" type="text" placeholder="例如 macOS / Chrome 135" data-i18n-placeholder="phSystemInfo">
+          </div>
+          <div class="field span-6">
+            <label for="cpu-info">CPU</label>
+            <input id="cpu-info" type="text" placeholder="例如 16 logical cores" data-i18n-placeholder="phCpuInfo">
+          </div>
+          <div class="field span-6">
+            <label for="framework-info" data-i18n="labelFrameworkInfo">推理框架</label>
+            <input id="framework-info" type="text" list="framework-presets" placeholder="例如 vLLM / SGLang / TGI" data-i18n-placeholder="phFrameworkInfo">
+          </div>
+          <div class="field span-6">
+            <label id="feature-label" data-i18n="labelFeatures">服务端 Feature</label>
+            <details class="multi-select" id="feature-select">
+              <summary>
+                <div class="multi-select-summary">
+                  <div class="multi-select-value feature-selected-list" id="feature-summary-value">
+                    <span class="feature-selected-empty">不选，当前不标注服务端 feature</span>
+                  </div>
+                  <span class="multi-select-note" id="feature-summary-note">可多选或不选；会进入截图导出。</span>
+                </div>
+                <span class="multi-select-caret" aria-hidden="true">▾</span>
+              </summary>
+              <div class="multi-select-menu">
+                <div class="multi-select-options">
+                  <label class="multi-select-option"><input type="checkbox" value="mtp" data-feature-option><span>mtp</span></label>
+                  <label class="multi-select-option"><input type="checkbox" value="dflash" data-feature-option><span>dflash</span></label>
+                  <label class="multi-select-option"><input type="checkbox" value="prefix cache" data-feature-option><span>prefix cache</span></label>
+                  <label class="multi-select-option"><input type="checkbox" value="chunked prefill" data-feature-option><span>chunked prefill</span></label>
+                  <label class="multi-select-option"><input type="checkbox" value="tensor parallelism" data-feature-option><span>Tensor Parallelism</span></label>
+                  <label class="multi-select-option"><input type="checkbox" value="pd disaggregation" data-feature-option><span>pd disaggregation</span></label>
+                </div>
+                <div class="feature-custom-box">
+                  <div class="field-row">
+                    <input id="feature-custom-input" type="text" placeholder="输入自定义 feature，回车或点添加" data-i18n-placeholder="phFeatureCustom">
+                    <button class="btn btn-secondary btn-compact" id="feature-custom-add" type="button" data-i18n="btnAdd">添加</button>
+                  </div>
+                  <div class="feature-custom-tags" id="feature-custom-tags"></div>
+                </div>
+              </div>
+            </details>
+          </div>
+          <div class="field span-12">
+            <label for="memory-preset">Memory</label>
+            <div class="field-row memory-row">
+              <select id="memory-preset">
+                <option value="" data-i18n="optSelectDimm">选择单条内存规格</option>
+                <optgroup label="DDR4">
+                  <option value="8|DDR4-2400">8 GB DDR4-2400</option>
+                  <option value="16|DDR4-2400">16 GB DDR4-2400</option>
+                  <option value="32|DDR4-2400">32 GB DDR4-2400</option>
+                  <option value="64|DDR4-2400">64 GB DDR4-2400</option>
+                  <option value="8|DDR4-2666">8 GB DDR4-2666</option>
+                  <option value="16|DDR4-2666">16 GB DDR4-2666</option>
+                  <option value="32|DDR4-2666">32 GB DDR4-2666</option>
+                  <option value="64|DDR4-2666">64 GB DDR4-2666</option>
+                  <option value="8|DDR4-2933">8 GB DDR4-2933</option>
+                  <option value="16|DDR4-2933">16 GB DDR4-2933</option>
+                  <option value="32|DDR4-2933">32 GB DDR4-2933</option>
+                  <option value="64|DDR4-2933">64 GB DDR4-2933</option>
+                  <option value="8|DDR4-3200">8 GB DDR4-3200</option>
+                  <option value="16|DDR4-3200">16 GB DDR4-3200</option>
+                  <option value="32|DDR4-3200">32 GB DDR4-3200</option>
+                  <option value="64|DDR4-3200">64 GB DDR4-3200</option>
+                </optgroup>
+                <optgroup label="DDR5">
+                  <option value="16|DDR5-4400">16 GB DDR5-4400</option>
+                  <option value="24|DDR5-4400">24 GB DDR5-4400</option>
+                  <option value="32|DDR5-4400">32 GB DDR5-4400</option>
+                  <option value="48|DDR5-4400">48 GB DDR5-4400</option>
+                  <option value="64|DDR5-4400">64 GB DDR5-4400</option>
+                  <option value="16|DDR5-4800">16 GB DDR5-4800</option>
+                  <option value="24|DDR5-4800">24 GB DDR5-4800</option>
+                  <option value="32|DDR5-4800">32 GB DDR5-4800</option>
+                  <option value="48|DDR5-4800">48 GB DDR5-4800</option>
+                  <option value="64|DDR5-4800">64 GB DDR5-4800</option>
+                  <option value="16|DDR5-5600">16 GB DDR5-5600</option>
+                  <option value="24|DDR5-5600">24 GB DDR5-5600</option>
+                  <option value="32|DDR5-5600">32 GB DDR5-5600</option>
+                  <option value="48|DDR5-5600">48 GB DDR5-5600</option>
+                  <option value="64|DDR5-5600">64 GB DDR5-5600</option>
+                  <option value="16|DDR5-6000">16 GB DDR5-6000</option>
+                  <option value="24|DDR5-6000">24 GB DDR5-6000</option>
+                  <option value="32|DDR5-6000">32 GB DDR5-6000</option>
+                  <option value="48|DDR5-6000">48 GB DDR5-6000</option>
+                  <option value="64|DDR5-6000">64 GB DDR5-6000</option>
+                  <option value="16|DDR5-6400">16 GB DDR5-6400</option>
+                  <option value="24|DDR5-6400">24 GB DDR5-6400</option>
+                  <option value="32|DDR5-6400">32 GB DDR5-6400</option>
+                  <option value="48|DDR5-6400">48 GB DDR5-6400</option>
+                  <option value="64|DDR5-6400">64 GB DDR5-6400</option>
+                </optgroup>
+              </select>
+              <input id="memory-count" class="memory-count-input" type="number" min="1" step="1" value="1" placeholder="数量" data-i18n-placeholder="phCount">
+              <input id="memory-info" class="memory-summary-input" type="text" placeholder="自动汇总总容量与规格" data-i18n-placeholder="phMemoryInfo" readonly>
+            </div>
+            <p class="hint" data-i18n-html="hintMemory">按 <code>单条规格 × 数量</code> 自动汇总，例如 <code>8 x 64 GB DDR5-5600 = 512 GB</code>。若只识别到总量，会显示浏览器可见总内存。</p>
+          </div>
+          <div class="field span-10">
+            <label for="gpu-info">GPU</label>
+            <input id="gpu-info" type="text" placeholder="例如 NVIDIA RTX 4090" data-i18n-placeholder="phGpuInfo">
+          </div>
+          <div class="field span-2">
+            <label for="gpu-link" data-i18n="labelGpuLink">GPU Link</label>
+            <select id="gpu-link">
+              <option value="" selected data-i18n="optNotSet">未设置</option>
+              <option value="NVLINK">NVLINK</option>
+              <option value="P2P">P2P</option>
+              <option value="PCIE">PCIE</option>
+            </select>
+          </div>
+        </div>
+        <div class="mini-note" id="hardware-detect-note">
+          自动识别依赖浏览器能力：CPU 线程数、设备内存总量和 WebGL GPU 渲染器通常可获取；浏览器无法可靠识别内存代际 / 频率、GPU Link 拓扑，服务端 GPU / 推理框架 / Feature 也建议人工确认后补充。
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-title">
+        <div>
+          <h2 data-i18n="execTitle">执行控制</h2>
+          <p data-i18n-html="execDesc">测试按并发数量列表顺序执行；每个 case 会先预构造 Prompt，再执行可选 warmup 与重复测量，并按活跃时间窗口与 serving benchmark 口径聚合。</p>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="status-banner">
+          <div>
+            <strong id="status-title">待开始</strong>
+            <div class="hint" id="status-message">填写参数后可直接开始测试。</div>
+          </div>
+          <span class="status-pill ready" id="run-state-pill">Ready</span>
+        </div>
+        <div style="height: 16px;"></div>
+        <div class="actions-row">
+          <div class="actions-left">
+            <button class="btn btn-primary" id="start-benchmark" type="button" data-i18n="btnStart">开始测试</button>
+            <button class="btn btn-danger" id="stop-benchmark" type="button" disabled data-i18n="btnStop">停止</button>
+            <button class="btn btn-secondary" id="clear-results" type="button" data-i18n="btnClear">清空结果</button>
+          </div>
+          <div class="actions-right">
+            <button class="btn btn-share" id="share-snapshot" type="button" disabled data-i18n="btnSnapshot">截图导出</button>
+            <button class="btn btn-secondary" id="export-json" type="button" disabled data-i18n="btnExportJson">导出 JSON</button>
+            <button class="btn btn-secondary" id="import-baseline" type="button" data-i18n="btnImportBaseline">导入基线对比</button>
+            <button class="btn btn-secondary" id="clear-baseline" type="button" hidden data-i18n="btnClearBaseline">清除基线</button>
+            <button class="btn btn-secondary" id="export-csv" type="button" disabled data-i18n="btnExportCsv">导出 CSV</button>
+            <button class="btn btn-secondary" id="export-details" type="button" disabled data-i18n="btnExportDetails">导出请求明细</button>
+            <button class="btn btn-secondary" id="copy-summary" type="button" disabled data-i18n="btnCopySummary">复制摘要</button>
+            <input id="baseline-file-input" type="file" accept="application/json,.json" hidden>
+          </div>
+        </div>
+        <div style="height: 18px;"></div>
+        <div class="progress-wrap" id="progress-wrap">
+          <div class="progress-meta">
+            <span id="progress-label">尚未执行任何 case</span>
+            <span id="progress-numbers">0 / 0</span>
+          </div>
+          <div class="progress-track" id="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0">
+            <div class="progress-fill is-empty" id="progress-bar-fill"></div>
+          </div>
+          <div class="hint" id="current-batch-hint">当前 case：-</div>
+          <div class="hint" id="run-timing-hint"><span id="run-start-label" data-i18n="runStartLabel">开始时间：</span><span id="run-start-time">-</span>　<span id="run-elapsed-label" data-i18n="runElapsedLabel">耗时：</span><span id="run-elapsed-time">-</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="summary-panel">
+      <div class="section-title">
+        <div>
+          <h2 data-i18n="summaryTitle">摘要面板</h2>
+          <p data-i18n="summaryDesc">突出峰值 Prefill / Decode 吞吐、单并发最优 Decode、以及整体进度与延迟表现；支持导入历史 JSON 做 A/B 对比。</p>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="summary-grid summary-grid-six">
+          <div class="summary-card">
+            <div>
+              <small data-i18n="cardCaseProgress">Case 进度</small>
+              <strong id="summary-batches">0 / 0</strong>
+            </div>
+            <p id="summary-batches-note">还没有结果。</p>
+          </div>
+          <div class="summary-card">
+            <div>
+              <small data-i18n="cardSuccessRate">请求成功率</small>
+              <strong id="summary-success-rate">0%</strong>
+            </div>
+            <p id="summary-success-note">成功请求数 / 总请求数。</p>
+          </div>
+          <div class="summary-card">
+            <div>
+              <small data-i18n="cardPeakPrefill">Peak Prefill tok/s</small>
+              <strong id="summary-peak-prefill">-</strong>
+            </div>
+            <p id="summary-peak-prefill-note">所有成功 case 中的最高并发 Prefill 吞吐。</p>
+          </div>
+          <div class="summary-card">
+            <div>
+              <small data-i18n="cardPeakDecode">Peak Decode tok/s</small>
+              <strong id="summary-peak-decode">-</strong>
+            </div>
+            <p id="summary-peak-decode-note">最高并发 Decode 吞吐，并附带单并发最优 Decode。</p>
+          </div>
+          <div class="summary-card">
+            <div>
+              <small>TTFT P50</small>
+              <strong id="summary-single-ttft">-</strong>
+            </div>
+            <p id="summary-single-note">显示全局 TTFT P50，并附带 P95 / TPOT P50。</p>
+          </div>
+          <div class="summary-card">
+            <div>
+              <small>Total output tok/s</small>
+              <strong id="summary-parallel-throughput">-</strong>
+            </div>
+            <p id="summary-parallel-note">显示全局 total output tok/s，并附带 req/s、total tok/s 与 E2EL P50。</p>
+          </div>
+        </div>
+        <div class="baseline-panel" id="baseline-panel" hidden>
+          <div class="baseline-head">
+            <div>
+              <strong id="baseline-title">A/B 基线对比</strong>
+              <div class="baseline-meta" id="baseline-meta">-</div>
+            </div>
+            <button class="btn btn-secondary btn-compact" id="baseline-panel-clear" type="button" data-i18n="btnClearBaseline">清除基线</button>
+          </div>
+          <div class="baseline-delta-grid" id="baseline-delta-grid"></div>
+        </div>
+        <div hidden aria-hidden="true">
+          <span id="hardware-summary-system">未设置</span>
+          <span id="hardware-summary-cpu">未设置</span>
+          <span id="hardware-summary-memory">未设置</span>
+          <span id="hardware-summary-gpu">未设置</span>
+          <span id="hardware-summary-framework">未设置</span>
+          <span id="hardware-summary-features">未标注</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="results-panel">
+      <div class="section-title">
+        <div>
+          <h2 data-i18n="resultsTitle">Case 结果</h2>
+          <p data-i18n-html="resultsDesc">每行表示一个 serving benchmark case；TTFT / TPOT / E2EL 使用每请求明细计算 percentiles。表格里的 <code>Prefill tok/s</code> 与 <code>Decode tok/s</code> 按活跃时间并集聚合并发总吞吐。</p>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Case</th>
+                <th data-i18n="thRounds">轮次</th>
+                <th data-i18n="thConcurrency">并发</th>
+                <th data-i18n="thTargetInput">目标输入档位</th>
+                <th data-i18n="thAvgInput">平均输入</th>
+                <th data-i18n="thAvgOutput">平均输出</th>
+                <th>Prefill tok/s</th>
+                <th>Req/s</th>
+                <th>Decode tok/s</th>
+                <th>Total tok/s</th>
+                <th>TTFT P50</th>
+                <th>TTFT P95</th>
+                <th>TPOT P50</th>
+                <th>E2EL P50</th>
+                <th data-i18n="thStatus">状态</th>
+                <th data-i18n="thError">错误</th>
+              </tr>
+            </thead>
+            <tbody id="results-body">
+              <tr>
+                <td colspan="16" class="chart-empty">还没有结果。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="footer-note">
+        <div data-i18n-html="foot1">1. <strong>Request throughput</strong>：按 case 成功请求数除以 case 纯执行耗时计算（不含预生成 Prompt / 服务端 tokenize 耗时）。</div>
+        <div data-i18n-html="foot2">2. <strong>Prefill / Decode 吞吐</strong>：按各请求活跃 prefill / decode 时间区间的并集时长聚合，避免 <code>Request Rate &gt; 0</code>、多波次或重试退避间隔污染吞吐。</div>
+        <div data-i18n-html="foot3">3. <strong>TTFT &amp; TPOT（含 Reasoning 兼容）</strong>：硬件 TTFT 以首个任意输出 token（reasoning 或正文）计时，与包含思考 token 的 <code>completion_tokens</code> 口径一致；若有思考输出，会在诊断与明细中单独记录正文 TTFT。</div>
+        <div data-i18n-html="foot4">4. <strong>TPOT</strong>：按 <code>(请求总耗时 - TTFT) / max(output_tokens - 1, 1)</code> 计算每输出 token 平均生成时间。</div>
+        <div data-i18n-html="foot5">5. <strong>E2EL</strong>：单请求端到端总耗时。</div>
+        <div data-i18n-html="foot6">6. <strong>严格可比模式</strong>：要求接口返回流式 token 和准确输入/输出 token usage；OpenAI 兼容服务通常是 <code>usage.prompt_tokens</code> / <code>usage.completion_tokens</code>，Ollama Native 使用 <code>prompt_eval_count</code> / <code>eval_count</code>。</div>
+        <div data-i18n-html="foot7">7. <strong>目标输入与输出校准</strong>：输入档位在计时前通过服务端 token API 或校准因子逼近；诊断会同时检查输入偏差（&gt;8%）与输出偏差（&gt;15%，如早停 EOS）。</div>
+        <div data-i18n-html="foot8">8. <strong>前缀缓存规避与负载真实性</strong>：默认使用低重复自然英文词表并在首条消息注入唯一前缀（vLLM 尝试 <code>cache_salt</code>），避免重复词让投机解码 / MTP 接受率虚高。</div>
+        <div data-i18n-html="foot9">9. <strong>轮次与小样本提示</strong>：多轮展示吞吐变异系数 <code>CV</code>；若需统计可靠的 P95 或进入 continuous batching 稳态，建议在高级选项中将「每轮请求数」设为大于并发数（如 16~32）。</div>
+        <div data-i18n-html="foot10">10. <strong>浏览器并发上限</strong>：浏览器对明文 <code>http://</code> 同源存在最多 6 个并发连接限制；测 &gt;6 并发请通过 HTTPS (HTTP/2) 反代或使用服务端 CLI 基准工具。</div>
+      </div>
+    </section>
+
+    <section class="panel" id="visualization-panel">
+      <div class="section-title">
+        <div>
+          <h2 data-i18n="vizTitle">可视化</h2>
+          <p data-i18n="vizDesc">按输入上下文长度观察不同并发下的 prefill / decode 吞吐、TTFT P95 和 E2EL P95 变化；导入基线 JSON 后将以虚线叠加对比。</p>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="charts-grid">
+          <div class="chart-card">
+            <div class="chart-head">
+              <div>
+                <h3>Prefill Throughput</h3>
+                <p class="metric-note" data-i18n-html="chartNotePrefill">横轴为输入上下文长度，纵轴为 tok/s。按活跃 prefill 时间并集聚合 <code>sum(input_tokens) / active_prefill_window</code>。</p>
+              </div>
+              <div class="legend" id="prefill-throughput-legend"></div>
+            </div>
+            <div class="chart-box" id="prefill-throughput-chart">
+              <div class="chart-empty">执行后显示不同并发下的 prefill 吞吐量。</div>
+            </div>
+          </div>
+          <div class="chart-card">
+            <div class="chart-head">
+              <div>
+                <h3>Decode Throughput</h3>
+                <p class="metric-note" data-i18n-html="chartNoteDecode">横轴为输入上下文长度，纵轴为 tok/s。按活跃 decode 时间并集聚合 <code>sum(output_tokens - 1) / active_decode_window</code>。</p>
+              </div>
+              <div class="legend" id="decode-throughput-legend"></div>
+            </div>
+            <div class="chart-box" id="decode-throughput-chart">
+              <div class="chart-empty">执行后显示不同并发下的 decode 吞吐量。</div>
+            </div>
+          </div>
+          <div class="chart-card">
+            <div class="chart-head">
+              <div>
+                <h3>TTFT P95</h3>
+                <p class="metric-note" data-i18n-html="chartNoteTtft">展示较慢那部分请求的首字等待表现，比平均值更容易暴露排队卡顿和抖动（悬停可查看样本数 n）。</p>
+              </div>
+              <div class="legend" id="prefill-latency-legend"></div>
+            </div>
+            <div class="chart-box" id="prefill-latency-chart">
+              <div class="chart-empty">执行后显示不同并发下的 TTFT P95。</div>
+            </div>
+          </div>
+          <div class="chart-card">
+            <div class="chart-head">
+              <div>
+                <h3>E2EL P95</h3>
+                <p class="metric-note" data-i18n-html="chartNoteE2el">展示较慢那部分请求的完整等待时间，更接近用户对整条回复完成耗时的真实感受（悬停可查看样本数 n）。</p>
+              </div>
+              <div class="legend" id="first-token-latency-legend"></div>
+            </div>
+            <div class="chart-box" id="first-token-latency-chart">
+              <div class="chart-empty">执行后显示不同并发下的 E2EL P95。</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="signature-bar">
+      <a class="signature-link" href="https://www.zhihu.com/people/SyiY" target="_blank" rel="noopener noreferrer"><span class="signature-badge" aria-hidden="true">知</span><span>SyiY</span></a>
+      <span class="signature-sep">|</span>
+      <span class="signature-version" id="app-version-label">v0.3.0</span>
+      <span class="signature-sep">|</span>
+      <span class="signature-powered" id="powered-version-label">Powered by Antigravity</span>
+    </footer>
+  </div>
+
+  <datalist id="framework-presets">
+    <option value="vLLM"></option>
+    <option value="SGLang"></option>
+    <option value="TGI"></option>
+    <option value="LMDeploy"></option>
+    <option value="Ollama"></option>
+    <option value="TensorRT-LLM"></option>
+    <option value="llama.cpp"></option>
+    <option value="Transformers"></option>
+  </datalist>
+
+  <script>
+/*__INLINE_JS__*/
+  </script>
+</body>
+</html>

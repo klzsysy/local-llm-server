@@ -6,7 +6,7 @@
     "enabled": true
   },
   "assets": {
-    "directory": "."
+    "directory": "./llm-api-benchmark"
   },
   "compatibility_flags": [
     "nodejs_compat"

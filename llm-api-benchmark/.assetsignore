@@ -1,0 +1,5 @@
+# Exclude source/build/test files from Cloudflare Workers Static Assets deployment
+src/
+scripts/
+tests/
+.DS_Store
