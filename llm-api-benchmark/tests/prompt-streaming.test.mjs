@@ -5,13 +5,16 @@ import {
   buildRequestBody,
   calibratePromptWordCount,
   estimatePromptBudgetTokens,
+  estimateTokens,
   prepareCasePrompts,
   resolveReasoningProfile
 } from "../src/js/prompt.mjs";
 import {
   createThinkTagSplitter,
+  extractResponsesOutputParts,
   extractTextParts,
   readOllamaChatResponse,
+  readOpenAiResponsesResponse,
   readOpenAiSseResponse
 } from "../src/js/streaming.mjs";
 
@@ -231,4 +234,125 @@ test("readOllamaChatResponse parses message.thinking and NDJSON usage", async ()
   assert.equal(result.ttftMs, 200);
   assert.equal(result.answerTtftMs, 500);
   assert.equal(result.comparable, true);
+});
+
+test("buildPrompt handles 1M (1048576) tokens cleanly and estimateTokens matches single-pass expectations", () => {
+  assert.equal(estimateTokens("hello world 123, 测试!"), Math.round(2 + 0.4 + 2.4 + 0.3));
+  assert.equal(estimateTokens("   "), 0);
+
+  const start = performance.now();
+  const hugePrompt = buildPrompt(1048576, {
+    targetOutput: 512,
+    promptMode: "realistic",
+    cacheBustMode: "on",
+    systemPrompt: "",
+    promptPrefix: ""
+  }, "m-1m");
+  const elapsed = performance.now() - start;
+
+  assert.ok(Math.abs(hugePrompt.estimatedInputTokens - 1048576) <= 10, `Expected ~1M tokens, got ${hugePrompt.estimatedInputTokens}`);
+  assert.ok(elapsed < 1500, `1M prompt generation should complete swiftly, took ${elapsed}ms`);
+});
+
+test("buildRequestBody builds canonical OpenAI Responses API (/v1/responses) payloads", () => {
+  const prompt = buildPrompt(512, { targetOutput: 256, promptMode: "realistic", cacheBustMode: "on", systemPrompt: "You are concise." }, "rm1");
+  const o3Body = buildRequestBody(
+    {
+      completionEndpoint: "/v1/responses",
+      manualModel: "o3-mini",
+      targetOutput: 256,
+      temperature: 0,
+      strictComparable: true,
+      reasoningMode: "auto_off",
+      cacheBustMode: "on",
+      ignoreEosMode: "auto",
+      extraBodyText: '{"max_tokens":999}'
+    },
+    prompt,
+    { frameworkName: "OpenAI", isVllm: false }
+  );
+  assert.equal(o3Body.model, "o3-mini");
+  assert.equal(typeof o3Body.input, "string");
+  assert.ok(o3Body.instructions.includes("You are concise."));
+  assert.equal(o3Body.max_output_tokens, 256);
+  assert.equal(o3Body.store, false);
+  assert.equal(o3Body.stream, true);
+  assert.deepEqual(o3Body.reasoning, { effort: "low" });
+  assert.equal(o3Body.messages, undefined);
+  assert.equal(o3Body.max_tokens, undefined);
+  assert.equal(o3Body.stream_options, undefined);
+
+  const vllmRespBody = buildRequestBody(
+    {
+      completionEndpoint: "/v1/responses",
+      manualModel: "Qwen/Qwen3-32B",
+      targetOutput: 256,
+      temperature: 0,
+      strictComparable: true,
+      reasoningMode: "auto_off",
+      cacheBustMode: "on",
+      ignoreEosMode: "auto",
+      extraBodyText: ""
+    },
+    prompt,
+    { frameworkName: "vLLM 0.9", isVllm: true }
+  );
+  assert.equal(vllmRespBody.ignore_eos, true);
+  assert.equal(vllmRespBody.cache_salt, "rm1");
+  assert.equal(vllmRespBody.chat_template_kwargs?.enable_thinking, false);
+});
+
+test("readOpenAiResponsesResponse parses SSE reasoning/output_text deltas, usage, and response.failed", async () => {
+  const sseChunks = [
+    'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1"}}\n\n',
+    'event: response.reasoning_summary_text.delta\ndata: {"type":"response.reasoning_summary_text.delta","delta":"Step 1: analyze."}\n\n',
+    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Final "}\n\n',
+    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"answer."}\n\n',
+    'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":1024,"output_tokens":200,"total_tokens":1224,"output_tokens_details":{"reasoning_tokens":50}}}}\n\n'
+  ];
+  const times = [50, 300, 900, 1200, 2300, 2300];
+  let idx = 0;
+  const result = await readOpenAiResponsesResponse({
+    response: { body: makeReadableStream(sseChunks) },
+    requestStartedAt: 0,
+    requestIndex: 1,
+    sharedPrompt: { estimatedInputTokens: 1024, tokenCountMode: "responses_input_tokens" },
+    settings: { strictComparable: true },
+    nowFn: () => times[Math.min(idx++, times.length - 1)]
+  });
+
+  assert.equal(result.comparable, true);
+  assert.equal(result.exactUsage, true);
+  assert.equal(result.hasReasoningOutput, true);
+  assert.equal(result.inputTokens, 1024);
+  assert.equal(result.outputTokens, 200);
+  assert.equal(result.ttftMs, 300);
+  assert.equal(result.answerTtftMs, 900);
+  // TPOT = (2300 - 300) / 199 ≈ 10.05 ms/tok
+  assert.ok(result.tpotMs > 10.0 && result.tpotMs < 10.1, `Expected TPOT ~10.05ms, got ${result.tpotMs}`);
+
+  // Error handling on response.failed
+  const failedChunks = [
+    'event: response.failed\ndata: {"type":"response.failed","response":{"error":{"code":"server_error","message":"Backend overloaded"}}}\n\n'
+  ];
+  await assert.rejects(
+    () => readOpenAiResponsesResponse({
+      response: { body: makeReadableStream(failedChunks) },
+      requestStartedAt: 0,
+      requestIndex: 2,
+      sharedPrompt: { estimatedInputTokens: 100 },
+      settings: { strictComparable: true }
+    }),
+    /Backend overloaded/
+  );
+
+  // Non-streaming extractResponsesOutputParts
+  const extracted = extractResponsesOutputParts({
+    output: [
+      { type: "reasoning", summary: [{ type: "summary_text", text: "Plan" }] },
+      { type: "message", content: [{ type: "output_text", text: "Result body" }] }
+    ]
+  });
+  assert.equal(extracted.reasoningText, "Plan");
+  assert.equal(extracted.contentText, "Result body");
 });

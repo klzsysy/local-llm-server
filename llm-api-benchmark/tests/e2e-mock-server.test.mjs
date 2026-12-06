@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { buildRequestBody, prepareCasePrompts } from "../src/js/prompt.mjs";
-import { readOllamaChatResponse, readOpenAiSseResponse } from "../src/js/streaming.mjs";
+import { readOllamaChatResponse, readOpenAiResponsesResponse, readOpenAiSseResponse } from "../src/js/streaming.mjs";
 import { aggregateBatch } from "../src/js/metrics.mjs";
 import { buildServerMetricsDelta, parseMetricsCapabilities } from "../src/js/prometheus.mjs";
 import { joinUrl, normalizeTokenCount } from "../src/js/utils.mjs";
@@ -63,6 +63,34 @@ test("E2E over real HTTP mock server (OpenAI SSE with proxy prefix, render calib
       await new Promise((r) => setTimeout(r, 20));
       res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: promptToks, completion_tokens: genToks } })}\n\n`);
       res.write("data: [DONE]\n\n");
+      res.end();
+      return;
+    }
+
+    if (req.url === "/proxy/v1/responses/input_tokens") {
+      const parsed = JSON.parse(bodyText || "{}");
+      const text = [parsed.instructions, parsed.input].filter(Boolean).join(" ");
+      const count = Math.round(text.split(/\s+/).filter(Boolean).length * 1.2 + 24);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ input_tokens: count }));
+      return;
+    }
+
+    if (req.url === "/proxy/v1/responses") {
+      const parsed = JSON.parse(bodyText || "{}");
+      assert.equal(typeof parsed.input, "string");
+      assert.equal(parsed.store, false);
+      const text = [parsed.instructions, parsed.input].filter(Boolean).join(" ");
+      const pToks = Math.round(text.split(/\s+/).filter(Boolean).length * 1.2 + 24);
+      const gToks = parsed.max_output_tokens || 64;
+
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Server": "vLLM/0.9.0" });
+      res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "resp_e2e" } })}\n\n`);
+      await new Promise((r) => setTimeout(r, 15));
+      res.write(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: "Responses API " })}\n\n`);
+      await new Promise((r) => setTimeout(r, 15));
+      res.write(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: "streaming ok." })}\n\n`);
+      res.write(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "resp_e2e", usage: { input_tokens: pToks, output_tokens: gToks, total_tokens: pToks + gToks } } })}\n\n`);
       res.end();
       return;
     }
@@ -182,4 +210,41 @@ test("E2E over real HTTP mock server (OpenAI SSE with proxy prefix, render calib
   assert.equal(ollamaResult.comparable, true);
   assert.equal(ollamaResult.hasReasoningOutput, true);
   assert.equal(ollamaResult.outputTokens, 64);
+
+  // 7. Verify OpenAI Responses API (/v1/responses + /v1/responses/input_tokens) over real HTTP
+  const respSettings = { ...settings, completionEndpoint: "/v1/responses" };
+  const respPrompts = await prepareCasePrompts({
+    batch: { batchId: 2, mode: "single", concurrency: 1, targetInput: 512, targetOutput: 64, requestCount: 1 },
+    settings: respSettings,
+    requestTotal: 1,
+    roundIndex: 1,
+    benchmarkRunId: "e2e-resp",
+    tokenMode: "responses_input_tokens",
+    countTokensFn: async (s, p) => {
+      const r = await fetch(joinUrl(s.baseUrl, "/v1/responses/input_tokens"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: s.manualModel, input: p.userPrompt, ...(p.systemPrompt ? { instructions: p.systemPrompt } : {}) })
+      });
+      const data = await r.json();
+      return data.input_tokens;
+    }
+  });
+  const respStart = performance.now();
+  const respHttp = await fetch(joinUrl(baseUrl, "/v1/responses"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(buildRequestBody(respSettings, respPrompts[0], { isVllm: true }))
+  });
+  const respResult = await readOpenAiResponsesResponse({
+    response: respHttp,
+    requestStartedAt: respStart,
+    requestIndex: 1,
+    sharedPrompt: respPrompts[0],
+    settings: respSettings
+  });
+  assert.equal(respResult.comparable, true);
+  assert.equal(respResult.exactUsage, true);
+  assert.ok(Math.abs(respResult.inputTokens - 512) <= 10, `Expected calibrated ~512 tokens, got ${respResult.inputTokens}`);
+  assert.equal(respResult.outputTokens, 64);
 });

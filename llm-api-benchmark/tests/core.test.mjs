@@ -4,6 +4,9 @@ import {
   escapeCsv,
   estimateTextWidth,
   formatCsvNumber,
+  formatTokenCountCompact,
+  inferEndpointProfile,
+  isOpenAiResponsesEndpoint,
   isRetryableRequestError,
   joinUrl,
   normalizeTokenCount,
@@ -148,4 +151,24 @@ test("sleep aborts immediately when signal aborts", async () => {
   await sleep(5000, controller.signal);
   const elapsed = Date.now() - start;
   assert.ok(elapsed < 500, `Expected sleep to abort quickly, took ${elapsed}ms`);
+});
+
+test("formatTokenCountCompact formats K and M units cleanly up to 1M+", () => {
+  assert.equal(formatTokenCountCompact(256), "256");
+  assert.equal(formatTokenCountCompact(4096), "4K");
+  assert.equal(formatTokenCountCompact(262144), "256K");
+  assert.equal(formatTokenCountCompact(524288), "512K");
+  assert.equal(formatTokenCountCompact(1048576), "1M");
+  assert.equal(formatTokenCountCompact(1572864), "1.5M");
+  assert.equal(formatTokenCountCompact(2097152), "2M");
+});
+
+test("isOpenAiResponsesEndpoint and inferEndpointProfile detect Responses API endpoints", () => {
+  assert.equal(isOpenAiResponsesEndpoint({ completionEndpoint: "/v1/responses" }), true);
+  assert.equal(isOpenAiResponsesEndpoint({ completionEndpoint: "/v1/responses/" }), true);
+  assert.equal(isOpenAiResponsesEndpoint({ completionEndpoint: "/proxy/v1/responses" }), true);
+  assert.equal(isOpenAiResponsesEndpoint({ completionEndpoint: "/v1/chat/completions" }), false);
+  assert.equal(inferEndpointProfile("/v1/responses", "/v1/models"), "openai_responses");
+  assert.equal(inferEndpointProfile("/v1/chat/completions", "/v1/models"), "openai");
+  assert.equal(inferEndpointProfile("/api/chat", "/api/tags"), "ollama_native");
 });

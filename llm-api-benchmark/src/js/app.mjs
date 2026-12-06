@@ -6,6 +6,7 @@ import {
   CONTEXT_BUDGET_HEADROOM_TOKENS,
   DEFAULT_COMPLETION_ENDPOINT,
   DEFAULT_MODELS_ENDPOINT,
+  DEFAULT_RESPONSES_ENDPOINT,
   FEATURE_PRESETS,
   HIDDEN_AUTO_CAPABILITY_TAGS,
   HTTP1_BROWSER_CONCURRENCY_LIMIT,
@@ -15,6 +16,7 @@ import {
   POWERED_BY_MODEL,
   REQUEST_RETRY_LIMIT,
   SETTINGS_SCHEMA_VERSION,
+  START_TOKEN_PRESETS,
   STORAGE_KEY,
   TARGET_OUTPUT_PRESETS
 } from "./constants.mjs";
@@ -42,8 +44,10 @@ import {
 import {
   extractApiError,
   extractMessageText,
+  extractResponsesOutputParts,
   normalizeUsage,
   readOllamaChatResponse,
+  readOpenAiResponsesResponse,
   readOpenAiSseResponse
 } from "./streaming.mjs";
 import {
@@ -89,6 +93,7 @@ import {
   inferEndpointProfile,
   isLocalhostLikeHost,
   isOllamaNativeChatEndpoint,
+  isOpenAiResponsesEndpoint,
   isPrivateIpv4Host,
   isRetryableRequestError,
   joinUrl,
@@ -200,7 +205,8 @@ function init() {
 function cacheElements() {
   const ids = [
     "base-url", "endpoint-profile", "completion-endpoint", "models-endpoint", "refresh-models", "selected-model",
-    "manual-model", "api-key", "remember-api-key", "request-timeout", "batch-gap", "start-tokens", "growth-factor",
+    "manual-model", "api-key", "remember-api-key", "request-timeout", "batch-gap",
+    "start-tokens", "start-tokens-preset", "growth-factor",
     "max-tokens", "max-tokens-preset", "concurrency-list", "target-output", "target-output-preset",
     "warmup-requests", "repeat-rounds", "requests-per-round", "request-rate",
     "system-prompt", "prompt-prefix", "prompt-mode", "ignore-eos-mode", "auto-retry-mode",
@@ -288,6 +294,7 @@ function bindEvents() {
   els["language-toggle"].addEventListener("click", toggleLanguage);
   els["detect-hardware"].addEventListener("click", () => detectHardwareInfo(true));
   els["detect-capabilities"].addEventListener("click", () => detectServerCapabilities(false));
+  els["start-tokens-preset"].addEventListener("change", () => applyPresetValue("start-tokens-preset", "start-tokens"));
   els["max-tokens-preset"].addEventListener("change", () => applyPresetValue("max-tokens-preset", "max-tokens"));
   els["target-output-preset"].addEventListener("change", () => applyPresetValue("target-output-preset", "target-output"));
   getFeaturePresetCheckboxes().forEach((checkbox) => {
@@ -318,6 +325,7 @@ function scheduleSettingsMutation(event) {
 
 function handleSettingsMutation(event) {
   const sourceId = event?.target?.id || "";
+  syncPresetControl("start-tokens-preset", els["start-tokens"].value, START_TOKEN_PRESETS);
   syncPresetControl("max-tokens-preset", els["max-tokens"].value, MAX_TOKEN_PRESETS);
   syncPresetControl("target-output-preset", els["target-output"].value, TARGET_OUTPUT_PRESETS);
   syncEndpointProfileFromEndpoints();
@@ -349,8 +357,13 @@ function loadSettings() {
   if (savedSchemaVersion < 4 && String(saved.warmupRequests || "") === "1") {
     saved.warmupRequests = "0";
   }
-  if (savedSchemaVersion < 5 && (!Object.prototype.hasOwnProperty.call(saved, "repeatRounds") || String(saved.repeatRounds || "") === "1")) {
-    saved.repeatRounds = "2";
+  if (savedSchemaVersion < 7) {
+    if (!Object.prototype.hasOwnProperty.call(saved, "repeatRounds") || String(saved.repeatRounds || "") === "2") {
+      saved.repeatRounds = "1";
+    }
+    if (!Object.prototype.hasOwnProperty.call(saved, "requestTimeout") || String(saved.requestTimeout || "") === "180") {
+      saved.requestTimeout = "300";
+    }
   }
 
   const defaults = {
@@ -362,7 +375,7 @@ function loadSettings() {
     manualModel: "",
     apiKey: "",
     rememberApiKey: false,
-    requestTimeout: "180",
+    requestTimeout: "300",
     batchGap: "0.3",
     startTokens: "256",
     growthFactor: "2",
@@ -370,7 +383,7 @@ function loadSettings() {
     concurrencyList: "1,2,4",
     targetOutput: "512",
     warmupRequests: "0",
-    repeatRounds: "2",
+    repeatRounds: "1",
     requestsPerRound: "0",
     requestRate: "0",
     systemPrompt: "",
@@ -445,6 +458,7 @@ function loadSettings() {
   els["extra-headers"].value = values.extraHeaders;
   els["extra-body"].value = values.extraBody;
   syncEndpointProfileFromEndpoints();
+  syncPresetControl("start-tokens-preset", values.startTokens, START_TOKEN_PRESETS);
   syncPresetControl("max-tokens-preset", values.maxTokens, MAX_TOKEN_PRESETS);
   syncPresetControl("target-output-preset", values.targetOutput, TARGET_OUTPUT_PRESETS);
   syncMemorySummary();
@@ -533,6 +547,9 @@ function applyEndpointProfileSelection() {
   const profile = els["endpoint-profile"].value;
   if (profile === "openai") {
     els["completion-endpoint"].value = DEFAULT_COMPLETION_ENDPOINT;
+    els["models-endpoint"].value = DEFAULT_MODELS_ENDPOINT;
+  } else if (profile === "openai_responses") {
+    els["completion-endpoint"].value = DEFAULT_RESPONSES_ENDPOINT;
     els["models-endpoint"].value = DEFAULT_MODELS_ENDPOINT;
   } else if (profile === "ollama_native") {
     els["completion-endpoint"].value = "/api/chat";
@@ -1245,6 +1262,16 @@ async function detectServerCapabilities(isSilent) {
             }
           });
         }
+        if (routes && routes.has("/v1/responses/input_tokens")) {
+          followupTasks.responsesInputTokens = probeJsonEndpoint(settings, "/v1/responses/input_tokens", {
+            ...opts,
+            method: "POST",
+            body: {
+              model,
+              input: "benchmark capability probe"
+            }
+          });
+        }
       }
       if (framework === "Ollama" || (!framework && isOllamaProfile)) {
         followupTasks.ollamaShow = probeJsonEndpoint(settings, "/api/show", {
@@ -1384,7 +1411,7 @@ function buildCapabilityProbeResult(settings, probes) {
     }
   };
 
-  const { version: versionProbe, openapi, sglangServerInfo: sglangInfo, sglangModelInfo, ollamaVersion, metrics, sglangLoadsMetrics, tokenize, render, messagesCountTokens, ollamaShow } = probes;
+  const { version: versionProbe, openapi, sglangServerInfo: sglangInfo, sglangModelInfo, ollamaVersion, metrics, sglangLoadsMetrics, tokenize, render, messagesCountTokens, responsesInputTokens, ollamaShow } = probes;
 
   if (versionProbe?.ok) {
     mark("versionEndpoint", true);
@@ -1489,6 +1516,16 @@ function buildCapabilityProbeResult(settings, probes) {
     addProbeError("/v1/messages/count_tokens", messagesCountTokens, { ignoreStatuses: [400, 422] });
   }
 
+  if (responsesInputTokens?.ok && extractTokenCountFromPayload(responsesInputTokens.payload) != null) {
+    mark("responsesInputTokens", true);
+    addFeature("responses input_tokens");
+    if (isOpenAiResponsesEndpoint(settings) || result.tokenCountMode === "heuristic") {
+      result.tokenCountMode = "responses_input_tokens";
+    }
+  } else if (responsesInputTokens) {
+    addProbeError("/v1/responses/input_tokens", responsesInputTokens, { ignoreStatuses: [400, 422] });
+  }
+
   if (result.tokenCountMode === "heuristic" && capabilities.tokenize) {
     result.tokenCountMode = "tokenize";
   }
@@ -1538,6 +1575,8 @@ function buildCapabilityProbeResult(settings, probes) {
     notes.push(pickText("已探测到 messages count_tokens，将在计时前使用服务端计数校准输入长度。", "Messages count_tokens detected; prompt sizing will calibrate via server counts before timing."));
   } else if (result.tokenCountMode === "tokenize") {
     warnings.push(pickText("已探测到 tokenize API；将在计时前校准输入长度（chat 模板后可能有轻微偏差）。", "Tokenize API detected; prompt sizing will calibrate before timing."));
+  } else if (result.tokenCountMode === "responses_input_tokens") {
+    notes.push(pickText("已探测到 /v1/responses/input_tokens，将在计时前精准校准 Responses API 输入长度。", "/v1/responses/input_tokens detected; prompt sizing will calibrate exact Responses input tokens before timing."));
   } else if (result.tokenCountMode === "render") {
     notes.push(pickText("已探测到 chat render token_ids，将在计时前精准校准模板后输入长度。", "Chat render token_ids detected; prompt sizing will calibrate exact templated token counts before timing."));
   }
@@ -1661,6 +1700,7 @@ function buildCapabilityDetailItems(probe) {
 
 function formatTokenCountModeLabel(mode) {
   switch (mode) {
+    case "responses_input_tokens": return "responses count";
     case "render": return "chat render";
     case "messages_count": return "messages count";
     case "tokenize": return "tokenize";
@@ -2701,6 +2741,7 @@ async function runSingleRequest(batch, settings, requestIndex, sharedPrompt) {
       });
     }
 
+    const isResponsesApi = isOpenAiResponsesEndpoint(settings);
     const isSse = Boolean(response.body && (contentType.includes("text/event-stream") || contentType.includes("text/plain")));
     if (!isSse) {
       if (settings.strictComparable) {
@@ -2712,9 +2753,12 @@ async function runSingleRequest(batch, settings, requestIndex, sharedPrompt) {
 
       const endedAt = performance.now();
       const usage = normalizeUsage(payload.usage);
-      const outputText = extractMessageText(payload);
+      const extracted = isResponsesApi
+        ? extractResponsesOutputParts(payload)
+        : { contentText: extractMessageText(payload), reasoningText: "" };
+      const combinedLen = extracted.contentText.length + extracted.reasoningText.length;
       const inputTokens = usage.promptTokens ?? sharedPrompt.actualInputTokens ?? sharedPrompt.estimatedInputTokens;
-      const outputTokens = usage.completionTokens ?? Math.max(1, Math.round(outputText.length / 4));
+      const outputTokens = usage.completionTokens ?? Math.max(1, Math.round(combinedLen / 4));
       const totalMs = endedAt - requestStartedAt;
       const exactUsage = usage.promptTokens != null && usage.completionTokens != null;
       return {
@@ -2733,10 +2777,22 @@ async function runSingleRequest(batch, settings, requestIndex, sharedPrompt) {
         e2eMs: totalMs,
         totalMs,
         exactUsage,
-        hasReasoningOutput: false,
+        hasReasoningOutput: Boolean(extracted.reasoningText || Number(usage.reasoningTokens) > 0),
         tokenCountMode: sharedPrompt.tokenCountMode || "heuristic",
         comparable: false
       };
+    }
+
+    if (isResponsesApi) {
+      return await readOpenAiResponsesResponse({
+        response,
+        requestStartedAt,
+        requestIndex,
+        sharedPrompt,
+        settings,
+        onStreamProgress,
+        clearStreamStallTimer
+      });
     }
 
     return await readOpenAiSseResponse({
@@ -2834,9 +2890,14 @@ function applyRequestCompatibilityFallback(error, settings) {
     pushCompatibilityWarning(pickText("服务端拒绝 stream_options.include_usage，已自动移除后重试。", "Server rejected stream_options.include_usage; removed and retried."));
     return true;
   }
-  if (/chat_template_kwargs|enable_thinking|reasoning_effort|thinking/.test(message) && !settings.disableReasoningPatch) {
+  if (/chat_template_kwargs|enable_thinking|reasoning_effort|\breasoning\b|thinking/.test(message) && !settings.disableReasoningPatch) {
     settings.disableReasoningPatch = true;
     pushCompatibilityWarning(pickText("服务端拒绝自动思考控制参数，已移除该补丁后重试。", "Server rejected reasoning-control patch; removed and retried."));
+    return true;
+  }
+  if (/\bstore\b/.test(message) && isOpenAiResponsesEndpoint(settings) && !settings.disableResponsesStore) {
+    settings.disableResponsesStore = true;
+    pushCompatibilityWarning(pickText("服务端拒绝 Responses API 的 store 参数，已移除后重试。", "Server rejected Responses API store parameter; removed and retried."));
     return true;
   }
   if (/\bthink\b/.test(message) && isOllamaNativeChatEndpoint(settings) && !settings.disableOllamaThink) {
@@ -2860,6 +2921,10 @@ function applyRequestCompatibilityFallback(error, settings) {
 // === Server-Side Token Counting ===
 async function countPromptTokensWithServer(settings, sharedPrompt, preferredMode, parentSignal) {
   if (parentSignal?.aborted) return null;
+  if ((preferredMode === "responses_input_tokens" || isOpenAiResponsesEndpoint(settings)) && state.capabilityProbe?.capabilities?.responsesInputTokens && !isOllamaNativeChatEndpoint(settings)) {
+    const counted = await countResponsesInputTokens(settings, sharedPrompt, parentSignal);
+    if (counted != null) return counted;
+  }
   if (preferredMode === "render" && state.capabilityProbe?.capabilities?.chatRenderTokenIds && !isOllamaNativeChatEndpoint(settings)) {
     const rendered = await countRenderedChatTokens(settings, sharedPrompt, parentSignal);
     if (rendered != null) return rendered;
@@ -2872,6 +2937,20 @@ async function countPromptTokensWithServer(settings, sharedPrompt, preferredMode
     return countRawPromptTokens(settings, sharedPrompt, parentSignal);
   }
   return null;
+}
+
+async function countResponsesInputTokens(settings, sharedPrompt, parentSignal) {
+  try {
+    const body = {
+      model: settings.manualModel || els["selected-model"].value,
+      input: sharedPrompt.userPrompt
+    };
+    if (sharedPrompt.systemPrompt) body.instructions = sharedPrompt.systemPrompt;
+    const response = await postCapabilityJson(settings, "/v1/responses/input_tokens", body, parentSignal);
+    return extractTokenCountFromPayload(response);
+  } catch (error) {
+    return null;
+  }
 }
 
 async function countMessagesTokens(settings, sharedPrompt, parentSignal) {
@@ -2890,7 +2969,10 @@ async function countMessagesTokens(settings, sharedPrompt, parentSignal) {
 
 async function countRenderedChatTokens(settings, sharedPrompt, parentSignal) {
   try {
-    const body = buildRequestBody(settings, sharedPrompt, getRequestBodyContext());
+    const renderSettings = isOpenAiResponsesEndpoint(settings)
+      ? { ...settings, completionEndpoint: DEFAULT_COMPLETION_ENDPOINT }
+      : settings;
+    const body = buildRequestBody(renderSettings, sharedPrompt, getRequestBodyContext());
     body.stream = false;
     delete body.stream_options;
     const response = await postCapabilityJson(settings, "/v1/chat/completions/render", body, parentSignal);
@@ -3563,8 +3645,8 @@ async function shareSnapshot() {
     const maxInput = formatTokenCountCompact(Number(els["max-tokens"].value) || 0) || (els["max-tokens"].value.trim() || "-");
     const targetOutput = els["target-output"].value.trim() || "-";
     const testConfigNote = pickText(
-      `并发 ${els["concurrency-list"].value.trim() || "-"} · 轮数 ${els["repeat-rounds"].value || "2"} · 模式 ${els["prompt-mode"].value || "realistic"}`,
-      `Conc ${els["concurrency-list"].value.trim() || "-"} · Rounds ${els["repeat-rounds"].value || "2"} · Mode ${els["prompt-mode"].value || "realistic"}`
+      `并发 ${els["concurrency-list"].value.trim() || "-"} · 轮数 ${els["repeat-rounds"].value || "1"} · 模式 ${els["prompt-mode"].value || "realistic"}`,
+      `Conc ${els["concurrency-list"].value.trim() || "-"} · Rounds ${els["repeat-rounds"].value || "1"} · Mode ${els["prompt-mode"].value || "realistic"}`
     );
 
     const chartDefs = [

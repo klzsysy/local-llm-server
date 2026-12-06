@@ -1,7 +1,8 @@
 export const STORAGE_KEY = "llm-api-benchmark-settings-v1";
-export const SETTINGS_SCHEMA_VERSION = 6;
+export const SETTINGS_SCHEMA_VERSION = 7;
 export const REPORT_SCHEMA_VERSION = 1;
 export const DEFAULT_COMPLETION_ENDPOINT = "/v1/chat/completions";
+export const DEFAULT_RESPONSES_ENDPOINT = "/v1/responses";
 export const DEFAULT_MODELS_ENDPOINT = "/v1/models";
 export const REQUEST_RETRY_LIMIT = 2;
 export const REQUEST_RETRY_BASE_DELAY_MS = 900;
@@ -10,7 +11,7 @@ export const CACHE_BUST_TOKEN_COUNT = 48;
 export const BASE_PROMPT_CALIBRATION = 1;
 export const CONTEXT_BUDGET_HEADROOM_TOKENS = 256;
 export const HTTP1_BROWSER_CONCURRENCY_LIMIT = 6;
-export const APP_VERSION = "v0.3.0";
+export const APP_VERSION = "v0.3.1";
 export const POWERED_BY_MODEL = "Antigravity";
 export const SHARE_QR_URL = "https://llm-test.ifaii.com";
 export const SHARE_QR_MATRIX = [
@@ -40,7 +41,8 @@ export const SHARE_QR_MATRIX = [
   "1000001000101001000110111",
   "1111111010011000101001001"
 ];
-export const MAX_TOKEN_PRESETS = ["4096", "8192", "16384", "32768", "65536", "131072", "262144"];
+export const START_TOKEN_PRESETS = ["256", "512", "1024", "2048", "4096", "8192", "16384", "32768", "65536"];
+export const MAX_TOKEN_PRESETS = ["4096", "8192", "16384", "32768", "65536", "131072", "262144", "524288", "1048576"];
 export const TARGET_OUTPUT_PRESETS = ["512", "1024", "2048", "4096", "8192"];
 export const FEATURE_PRESETS = [
   { value: "mtp", label: "mtp" },
@@ -62,7 +64,8 @@ export const HIDDEN_AUTO_CAPABILITY_TAGS = new Set([
   "kv cache metrics",
   "tokenize",
   "chat render token_ids",
-  "messages count_tokens"
+  "messages count_tokens",
+  "responses input_tokens"
 ]);
 export const CONCURRENCY_COLORS = ["#59d4ff", "#ffb259", "#59e3a8", "#ff7f7f", "#78a8ff", "#ffd76a", "#ff9ed6"];
 export const LEGACY_WORD_POOL = [

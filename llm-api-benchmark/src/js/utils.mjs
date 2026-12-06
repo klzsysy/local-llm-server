@@ -1,6 +1,7 @@
 import {
   DEFAULT_COMPLETION_ENDPOINT,
   DEFAULT_MODELS_ENDPOINT,
+  DEFAULT_RESPONSES_ENDPOINT,
   REQUEST_RETRY_BASE_DELAY_MS,
   REQUEST_RETRY_LIMIT
 } from "./constants.mjs";
@@ -110,11 +111,20 @@ export function isOllamaNativeChatEndpoint(settings) {
   return endpoint === "/api/chat" || endpoint === "/api/chat/" || endpoint.endsWith("/api/chat");
 }
 
+export function isOpenAiResponsesEndpoint(settings) {
+  const endpoint = normalizeEndpoint(settings?.completionEndpoint || "", DEFAULT_COMPLETION_ENDPOINT).toLowerCase();
+  const clean = endpoint.replace(/\/+$/, "");
+  return clean === DEFAULT_RESPONSES_ENDPOINT || clean === "/responses" || clean.endsWith("/responses");
+}
+
 export function inferEndpointProfile(completionEndpoint, modelsEndpoint) {
-  const completion = normalizeEndpoint(completionEndpoint, DEFAULT_COMPLETION_ENDPOINT);
-  const models = normalizeEndpoint(modelsEndpoint, DEFAULT_MODELS_ENDPOINT);
+  const completion = normalizeEndpoint(completionEndpoint, DEFAULT_COMPLETION_ENDPOINT).replace(/\/+$/, "");
+  const models = normalizeEndpoint(modelsEndpoint, DEFAULT_MODELS_ENDPOINT).replace(/\/+$/, "");
   if (completion === DEFAULT_COMPLETION_ENDPOINT && models === DEFAULT_MODELS_ENDPOINT) {
     return "openai";
+  }
+  if ((completion === DEFAULT_RESPONSES_ENDPOINT || completion === "/responses") && models === DEFAULT_MODELS_ENDPOINT) {
+    return "openai_responses";
   }
   if (completion === "/api/chat" && models === "/api/tags") {
     return "ollama_native";
@@ -177,6 +187,11 @@ export function formatTokenCountCompact(value) {
   }
   if (numeric < 1024) {
     return formatInteger(numeric);
+  }
+  if (numeric >= 1048576) {
+    const megaTokens = numeric / 1048576;
+    const fractionDigits = Number.isInteger(megaTokens) || megaTokens >= 100 ? 0 : 1;
+    return `${formatNumber(megaTokens, fractionDigits)}M`;
   }
   const kiloTokens = numeric / 1024;
   const fractionDigits = Number.isInteger(kiloTokens) || kiloTokens >= 100 ? 0 : 1;

@@ -6,18 +6,67 @@ import {
   REALISTIC_WORD_POOL
 } from "./constants.mjs";
 import { getResolvedLanguage, pickText } from "./i18n.mjs";
-import { clampNumber, isOllamaNativeChatEndpoint, mergeDeep, parseOptionalJson } from "./utils.mjs";
+import { clampNumber, isOllamaNativeChatEndpoint, isOpenAiResponsesEndpoint, mergeDeep, parseOptionalJson } from "./utils.mjs";
 
+// Single-pass zero-allocation token estimator (safe and fast even on 1M-token prompts).
 export function estimateTokens(text) {
-  if (!text || !text.trim()) {
+  if (!text) {
     return 0;
   }
-  const asciiWords = (text.match(/[A-Za-z]+/g) || []).length;
-  const numberGroups = (text.match(/\d+/g) || []).length;
-  const cjkChars = (text.match(/[\u3400-\u9fff]/g) || []).length;
-  const punctuationChars = (text.match(/[^\w\s\u3400-\u9fff]/g) || []).length;
+  const len = text.length;
+  let asciiWords = 0;
+  let numberGroups = 0;
+  let cjkChars = 0;
+  let punctuationChars = 0;
+  let hasNonSpace = false;
+  let inAscii = false;
+  let inDigit = false;
+
+  for (let i = 0; i < len; i += 1) {
+    const code = text.charCodeAt(i);
+    if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
+      hasNonSpace = true;
+      if (!inAscii) {
+        asciiWords += 1;
+        inAscii = true;
+      }
+      inDigit = false;
+    } else if (code >= 48 && code <= 57) {
+      hasNonSpace = true;
+      if (!inDigit) {
+        numberGroups += 1;
+        inDigit = true;
+      }
+      inAscii = false;
+    } else {
+      inAscii = false;
+      inDigit = false;
+      if (code === 32 || code === 10 || code === 13 || code === 9 || code === 12 || code === 11) {
+        continue;
+      }
+      hasNonSpace = true;
+      if (code >= 0x3400 && code <= 0x9fff) {
+        cjkChars += 1;
+      } else if (code !== 95) { // exclude '_' like [^\w]
+        punctuationChars += 1;
+      }
+    }
+  }
+
+  if (!hasNonSpace) {
+    return 0;
+  }
   const estimate = asciiWords + (numberGroups * 0.4) + (cjkChars * 1.2) + (punctuationChars * 0.15);
   return Math.max(1, Math.round(estimate));
+}
+
+function estimateFillerTokens(wordCount, promptMode) {
+  const safeWords = Math.max(0, Math.round(wordCount));
+  if (promptMode === "fixed_word") {
+    return safeWords;
+  }
+  // Every 20 words in realistic mode appends one period (0.15 token weight).
+  return safeWords + (Math.floor(safeWords / 20) * 0.15);
 }
 
 export function buildRequestMarker(batch, workerIndex, settings, benchmarkRunId) {
@@ -131,7 +180,7 @@ function buildPromptShell(settings, requestMarker) {
   };
 }
 
-// Assemble prompt with an explicit fillerWordCount (no heuristic override loop).
+// Assemble prompt with an explicit fillerWordCount (no heuristic override loop, O(1) token estimate).
 export function buildPromptWithWordCount(targetInputTokens, settings, requestMarker, fillerWordCount, seedOffset = 0) {
   const shell = buildPromptShell(settings, requestMarker);
   const safeFillerWords = Math.max(8, Math.round(fillerWordCount));
@@ -143,8 +192,7 @@ export function buildPromptWithWordCount(targetInputTokens, settings, requestMar
   }
   const filler = generateFillerWords(safeFillerWords, markerSeed, shell.promptMode);
   const userPrompt = `${shell.userPromptPrefix}${filler}`;
-  const candidate = shell.effectiveSystemPrompt ? `${shell.effectiveSystemPrompt}\n${userPrompt}` : userPrompt;
-  const estimatedInputTokens = estimateTokens(candidate);
+  const estimatedInputTokens = Math.max(1, Math.round(shell.baseEstimate + estimateFillerTokens(safeFillerWords, shell.promptMode)));
 
   return {
     systemPrompt: shell.effectiveSystemPrompt,
@@ -165,26 +213,15 @@ export function buildPrompt(targetInputTokens, settings, requestMarker, fillerAd
     8
   );
   const calibratedTarget = Math.max(shell.baseEstimate + 8, Math.round(targetInputTokens / calibration));
+  const tokensPerWord = shell.promptMode === "fixed_word" ? 1 : (1 + (0.15 / 20));
   const hasExplicitAdjustment = Number.isFinite(Number(fillerAdjustment)) && Number(fillerAdjustment) !== 0;
 
-  if (hasExplicitAdjustment) {
-    // Respect external (server-tokenizer) fillerAdjustment directly without pulling back to heuristic target.
-    const adjustedWords = Math.max(8, Math.round(calibratedTarget - shell.baseEstimate + Number(fillerAdjustment)));
-    return buildPromptWithWordCount(targetInputTokens, settings, requestMarker, adjustedWords, 0);
-  }
+  const baseFillerWords = Math.max(8, Math.round((calibratedTarget - shell.baseEstimate) / tokensPerWord));
+  const finalFillerWords = hasExplicitAdjustment
+    ? Math.max(8, Math.round(baseFillerWords + Number(fillerAdjustment)))
+    : baseFillerWords;
 
-  let fillerWordCount = Math.max(8, calibratedTarget - shell.baseEstimate);
-  let result = null;
-  for (let attempt = 0; attempt < 8; attempt += 1) {
-    result = buildPromptWithWordCount(targetInputTokens, settings, requestMarker, fillerWordCount, attempt);
-    const diff = calibratedTarget - result.estimatedInputTokens;
-    if (Math.abs(diff) <= 4) {
-      break;
-    }
-    fillerWordCount = Math.max(8, fillerWordCount + diff);
-  }
-
-  return result;
+  return buildPromptWithWordCount(targetInputTokens, settings, requestMarker, finalFillerWords, 0);
 }
 
 // Fast O(1) budget estimator for live UI validation (never allocates 256K filler strings per keystroke).
@@ -516,6 +553,60 @@ export function buildRequestBody(settings, sharedPrompt, context = {}) {
     };
     if (settings.reasoningMode === "auto_off" && !settings.disableOllamaThink && body.think === undefined) {
       body.think = false;
+    }
+    return body;
+  }
+
+  if (isOpenAiResponsesEndpoint(settings)) {
+    const baseForResponses = { ...base };
+    delete baseForResponses.messages;
+    delete baseForResponses.stream_options;
+    delete baseForResponses.max_tokens;
+    delete baseForResponses.max_completion_tokens;
+
+    const reasoningProfile = settings.disableReasoningPatch
+      ? { requestPatch: {} }
+      : resolveReasoningProfile(model, frameworkName, settings.reasoningMode);
+
+    let body = {
+      ...baseForResponses,
+      model,
+      input: sharedPrompt.userPrompt,
+      stream: true,
+      temperature: settings.strictComparable ? 0 : settings.temperature,
+      max_output_tokens: Math.max(1, Math.round(settings.targetOutput))
+    };
+
+    if (sharedPrompt.systemPrompt) {
+      body.instructions = sharedPrompt.systemPrompt;
+    }
+    if (body.store === undefined && !settings.disableResponsesStore) {
+      body.store = false;
+    }
+    if (settings.strictComparable && !settings.disableStrictTopP) {
+      body.top_p = 1;
+    }
+
+    if (!settings.disableReasoningPatch && reasoningProfile.requestPatch) {
+      if (reasoningProfile.requestPatch.reasoning_effort && !body.reasoning) {
+        body.reasoning = { effort: reasoningProfile.requestPatch.reasoning_effort };
+      }
+      if (reasoningProfile.requestPatch.chat_template_kwargs && (isVllm || isSglang)) {
+        body = mergeDeep(body, { chat_template_kwargs: reasoningProfile.requestPatch.chat_template_kwargs });
+      }
+      if (reasoningProfile.requestPatch.thinking) {
+        body = mergeDeep(body, { thinking: reasoningProfile.requestPatch.thinking });
+      }
+    }
+
+    if (settings.cacheBustMode === "on" && sharedPrompt.requestMarker && isVllm && !settings.disableCacheSalt) {
+      body.cache_salt = sharedPrompt.requestMarker;
+    }
+    const ignoreEosMode = settings.ignoreEosMode || "auto";
+    const shouldSetIgnoreEos = !settings.disableIgnoreEos
+      && (ignoreEosMode === "on" || (ignoreEosMode === "auto" && (isVllm || isSglang)));
+    if (shouldSetIgnoreEos && body.ignore_eos === undefined) {
+      body.ignore_eos = true;
     }
     return body;
   }
