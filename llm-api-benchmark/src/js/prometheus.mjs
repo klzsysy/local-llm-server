@@ -207,16 +207,13 @@ export function parseMetricsCapabilities(text, targetModel) {
     result.capabilities.prefillDecodeMetrics = true;
     addFeature("prefill/decode metrics");
   }
-  if (/vllm:prefix_cache_hits_total/.test(source) || /enable_prefix_caching="True"/.test(source)) {
+  const hasVllmPrefixCacheMetric = /vllm:(?:external_)?prefix_cache_(?:hits|queries)_total|vllm:prompt_tokens_cached_total/.test(source);
+  if (hasVllmPrefixCacheMetric || /enable_prefix_caching="(?:True|False)"/i.test(source)) {
     result.capabilities.prefixCacheMetrics = true;
-    addFeature("prefix cache");
   }
   if (/sglang[:_](prefix_cache|radix_cache|cache_hit_rate)/i.test(source)) {
     result.capabilities.prefixCacheMetrics = true;
     addFeature("prefix cache");
-  }
-  if (/enable_prefix_caching="True"/.test(source)) {
-    result.capabilities.prefixCacheEnabled = true;
   }
   if (/vllm:spec_decode_/.test(source) || /sglang[:_]spec_accept/.test(source)) {
     result.capabilities.specDecodeMetrics = true;
@@ -242,15 +239,21 @@ export function parseMetricsCapabilities(text, targetModel) {
   snapshot.kvCacheUsage = extractPrometheusAverageValue(samples, ["vllm:gpu_cache_usage_perc", "vllm:kv_cache_usage_perc", "sglang:token_usage", "sglang:kv_cache_usage_perc", "sglang_token_usage"], targetModel);
   snapshot.kvCacheUsageIsRatio = true;
   snapshot.prefixCacheHitRateGauge = extractPrometheusAverageValue(samples, ["vllm:prefix_cache_hit_rate", "vllm:prefix_cache_hits_rate", "sglang:cache_hit_rate", "sglang_cache_hit_rate"], targetModel);
-  snapshot.prefixCacheQueries = extractPrometheusSumValue(samples, ["vllm:prefix_cache_queries_total", "vllm:external_prefix_cache_queries_total"], targetModel);
-  snapshot.prefixCacheHits = extractPrometheusSumValue(samples, ["vllm:prefix_cache_hits_total", "vllm:external_prefix_cache_hits_total"], targetModel);
-  if (snapshot.prefixCacheHits == null) {
-    snapshot.prefixCacheHits = extractPrometheusSumValue(samples, ["vllm:prompt_tokens_cached_total"], targetModel);
-  }
+  const localPrefixQueries = extractPrometheusSumValue(samples, ["vllm:prefix_cache_queries_total"], targetModel);
+  const externalPrefixQueries = extractPrometheusSumValue(samples, ["vllm:external_prefix_cache_queries_total"], targetModel);
+  snapshot.prefixCacheQueries = (localPrefixQueries == null && externalPrefixQueries == null)
+    ? null
+    : (localPrefixQueries || 0) + (externalPrefixQueries || 0);
+  const localPrefixHits = extractPrometheusSumValue(samples, ["vllm:prefix_cache_hits_total"], targetModel);
+  const externalPrefixHits = extractPrometheusSumValue(samples, ["vllm:external_prefix_cache_hits_total"], targetModel);
+  snapshot.prefixCacheHits = (localPrefixHits == null && externalPrefixHits == null)
+    ? extractPrometheusSumValue(samples, ["vllm:prompt_tokens_cached_total"], targetModel)
+    : (localPrefixHits || 0) + (externalPrefixHits || 0);
   snapshot.prefixCacheHitRate = snapshot.prefixCacheHitRateGauge;
-  snapshot.prefixCacheHitRateScope = snapshot.prefixCacheHitRateGauge != null ? "gauge" : "cumulative";
+  snapshot.prefixCacheHitRateScope = snapshot.prefixCacheHitRateGauge != null ? "gauge" : null;
   if (snapshot.prefixCacheHitRate == null && snapshot.prefixCacheQueries > 0) {
     snapshot.prefixCacheHitRate = (snapshot.prefixCacheHits || 0) / snapshot.prefixCacheQueries;
+    snapshot.prefixCacheHitRateScope = "cumulative";
   }
 
   snapshot.promptTokenTotal = extractPrometheusSumValue(samples, ["vllm:prompt_tokens_total", "sglang:prompt_tokens_total", "sglang_prompt_tokens_total"], targetModel);
@@ -294,26 +297,60 @@ export function parseMetricsCapabilities(text, targetModel) {
     addFeature("chunked prefill");
   }
 
-  const cacheConfigMatch = source.match(/vllm:cache_config_info\{([^}]*)\}\s+1(?:\.0)?/);
-  if (cacheConfigMatch) {
-    const labels = parsePrometheusLabels(cacheConfigMatch[1]);
-    if (labels.enable_prefix_caching === "True") {
-      result.capabilities.prefixCacheEnabled = true;
-      addFeature("prefix cache");
+  const cacheConfigSamples = filterSamples(samples, ["vllm:cache_config_info"], targetModel);
+  let explicitPrefixCacheEnabled = null;
+  for (const sample of cacheConfigSamples) {
+    const rawFlag = sample.labels?.enable_prefix_caching;
+    if (/^true$/i.test(rawFlag || "")) {
+      explicitPrefixCacheEnabled = true;
+    } else if (/^false$/i.test(rawFlag || "") && explicitPrefixCacheEnabled == null) {
+      explicitPrefixCacheEnabled = false;
     }
-    if (labels.gpu_memory_utilization) {
-      snapshot.gpuMemoryUtilization = Number(labels.gpu_memory_utilization);
-      result.notes.push(`gpu_memory_utilization=${labels.gpu_memory_utilization}`);
+  }
+  let cacheConfigLabels = cacheConfigSamples[0]?.labels || null;
+  if (!cacheConfigLabels) {
+    const cacheConfigMatch = source.match(/vllm:cache_config_info\{([^}]*)\}\s+1(?:\.0)?/);
+    if (cacheConfigMatch) {
+      cacheConfigLabels = parsePrometheusLabels(cacheConfigMatch[1]);
     }
-    if (labels.num_gpu_blocks) {
-      snapshot.numGpuBlocks = Number(labels.num_gpu_blocks);
-      result.notes.push(`num_gpu_blocks=${labels.num_gpu_blocks}`);
+  }
+  if (explicitPrefixCacheEnabled == null) {
+    const rawFlag = cacheConfigLabels?.enable_prefix_caching;
+    if (/^true$/i.test(rawFlag || "") || /enable_prefix_caching="True"/i.test(source)) {
+      explicitPrefixCacheEnabled = true;
+    } else if (/^false$/i.test(rawFlag || "") || /enable_prefix_caching="False"/i.test(source)) {
+      explicitPrefixCacheEnabled = false;
     }
-    if (labels.block_size) {
-      snapshot.blockSize = Number(labels.block_size);
+  }
+  if (explicitPrefixCacheEnabled === true) {
+    result.capabilities.prefixCacheEnabled = true;
+    addFeature("prefix cache");
+  } else if (explicitPrefixCacheEnabled === false) {
+    result.capabilities.prefixCacheEnabled = false;
+    result.notes.push("enable_prefix_caching=False");
+  } else if (
+    hasVllmPrefixCacheMetric
+    && (snapshot.prefixCacheQueries > 0 || snapshot.prefixCacheHits > 0 || snapshot.prefixCacheHitRateGauge != null)
+  ) {
+    // Without cache_config_info, only infer prefix cache enabled when actual queries/hits or a hit-rate gauge exist.
+    result.capabilities.prefixCacheEnabled = true;
+    addFeature("prefix cache");
+  }
+
+  if (cacheConfigLabels) {
+    if (cacheConfigLabels.gpu_memory_utilization) {
+      snapshot.gpuMemoryUtilization = Number(cacheConfigLabels.gpu_memory_utilization);
+      result.notes.push(`gpu_memory_utilization=${cacheConfigLabels.gpu_memory_utilization}`);
     }
-    if (labels.max_model_len) {
-      snapshot.maxModelLen = normalizeTokenCount(labels.max_model_len);
+    if (cacheConfigLabels.num_gpu_blocks) {
+      snapshot.numGpuBlocks = Number(cacheConfigLabels.num_gpu_blocks);
+      result.notes.push(`num_gpu_blocks=${cacheConfigLabels.num_gpu_blocks}`);
+    }
+    if (cacheConfigLabels.block_size) {
+      snapshot.blockSize = Number(cacheConfigLabels.block_size);
+    }
+    if (cacheConfigLabels.max_model_len) {
+      snapshot.maxModelLen = normalizeTokenCount(cacheConfigLabels.max_model_len);
     }
   }
 

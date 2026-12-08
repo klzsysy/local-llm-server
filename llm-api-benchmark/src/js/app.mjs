@@ -1674,8 +1674,17 @@ function buildCapabilityDetailItems(probe) {
       value: snapshot.kvCacheUsage == null ? "-" : formatMetricPercent(snapshot.kvCacheUsage, snapshot.kvCacheUsageIsRatio !== false)
     },
     {
-      label: pickText("Prefix 命中", "Prefix Hit") + scopeSuffix(snapshot.prefixCacheHitRateScope),
-      value: snapshot.prefixCacheHitRate == null ? "-" : formatMetricPercent(snapshot.prefixCacheHitRate, true)
+      label: pickText("Prefix 命中", "Prefix Hit") + (
+        snapshot.prefixCacheHitRate == null ? "" : scopeSuffix(snapshot.prefixCacheHitRateScope)
+      ),
+      value: snapshot.prefixCacheHitRate == null
+        ? (capabilities.prefixCacheEnabled === false ? pickText("未开启", "Disabled") : "-")
+        : formatMetricPercent(snapshot.prefixCacheHitRate, true),
+      title: snapshot.prefixCacheHitRate == null && capabilities.prefixCacheEnabled === false
+        ? pickText("服务端 enable_prefix_caching=False", "Server reports enable_prefix_caching=False")
+        : snapshot.prefixCacheHitRate == null && capabilities.prefixCacheEnabled === true
+          ? pickText("服务端已开启 prefix caching，暂无查询", "Server prefix caching is enabled; no queries recorded yet")
+          : ""
     },
     {
       label: "Prompt tok/s",
@@ -2136,7 +2145,14 @@ function renderCacheBustStatus() {
     messages.push(pickText(`当前 Warmup=${warmupRequests}。`, `Warmup=${warmupRequests}.`));
   }
   if (frameworkName.includes("vllm")) {
-    messages.push(pickText("vLLM 建议服务端加 <code>--no-enable-prefix-caching</code>。", "For vLLM, consider <code>--no-enable-prefix-caching</code>."));
+    if (state.capabilityProbe?.capabilities?.prefixCacheEnabled === false) {
+      messages.push(pickText(
+        "已检测到 vLLM 服务端关闭 prefix caching（<code>enable_prefix_caching=False</code>）。",
+        "Detected vLLM prefix caching is disabled on the server (<code>enable_prefix_caching=False</code>)."
+      ));
+    } else {
+      messages.push(pickText("vLLM 建议服务端加 <code>--no-enable-prefix-caching</code>。", "For vLLM, consider <code>--no-enable-prefix-caching</code>."));
+    }
   } else if (frameworkName.includes("sglang")) {
     messages.push(pickText("SGLang 建议服务端加 <code>--disable-radix-cache</code> 或压测前 <code>/flush_cache</code>。", "For SGLang, consider <code>--disable-radix-cache</code> or <code>/flush_cache</code>."));
   }
@@ -2598,15 +2614,29 @@ async function sampleServerMetrics(settings, isRunBaseline) {
     } else {
       snapshot.sampledAtMs = performance.now();
     }
+    const prevCapabilities = (state.capabilityProbe && state.capabilityProbe.capabilities) || {};
+    const nextCapabilities = {
+      ...prevCapabilities,
+      ...(metricsInfo.capabilities || {})
+    };
+    const prevFeatures = Array.isArray(state.capabilityProbe?.detectedFeatures)
+      ? state.capabilityProbe.detectedFeatures
+      : [];
+    const nextFeatures = nextCapabilities.prefixCacheEnabled === false
+      ? prevFeatures.filter((item) => String(item || "").trim().toLowerCase() !== "prefix cache")
+      : nextCapabilities.prefixCacheEnabled === true
+        ? dedupeFeatureList([...prevFeatures, "prefix cache"])
+        : prevFeatures;
     state.capabilityProbe = {
       ...(state.capabilityProbe || createEmptyCapabilityProbe()),
       metricsSnapshot: snapshot,
-      capabilities: {
-        ...((state.capabilityProbe && state.capabilityProbe.capabilities) || {}),
-        ...(metricsInfo.capabilities || {})
-      }
+      capabilities: nextCapabilities,
+      detectedFeatures: nextFeatures
     };
     renderCapabilityPanel();
+    if (prevCapabilities.prefixCacheEnabled !== nextCapabilities.prefixCacheEnabled) {
+      renderCacheBustStatus();
+    }
   }
   return snapshot;
 }

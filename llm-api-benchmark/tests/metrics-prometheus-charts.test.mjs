@@ -97,6 +97,54 @@ vllm:time_to_first_token_seconds_bucket{model_name="model-a",le="+Inf"} 110
   assert.equal(after.serverTtftScope, "run");
 });
 
+test("Prometheus parser respects vLLM enable_prefix_caching flag and sums local + external prefix cache counters", () => {
+  const disabledMetrics = `
+vllm:prefix_cache_queries_total{engine="0",model_name="Qwen4-35B-A3B"} 0.0
+vllm:prefix_cache_hits_total{engine="0",model_name="Qwen4-35B-A3B"} 0.0
+vllm:external_prefix_cache_queries_total{engine="0",model_name="Qwen4-35B-A3B"} 0.0
+vllm:external_prefix_cache_hits_total{engine="0",model_name="Qwen4-35B-A3B"} 0.0
+vllm:cache_config_info{block_size="1152",enable_prefix_caching="False",engine="0",gpu_memory_utilization="0.88",num_gpu_blocks="1126"} 1.0
+`;
+  const disabled = parseMetricsCapabilities(disabledMetrics, "Qwen4-35B-A3B");
+  assert.equal(disabled.capabilities.prefixCacheMetrics, true);
+  assert.equal(disabled.capabilities.prefixCacheEnabled, false);
+  assert.ok(!disabled.features.includes("prefix cache"), "Should not tag 'prefix cache' when enable_prefix_caching=False");
+  assert.ok(disabled.notes.includes("enable_prefix_caching=False"));
+  assert.equal(disabled.snapshot.prefixCacheHitRate, null);
+  assert.equal(disabled.snapshot.prefixCacheHitRateScope, null);
+
+  const enabledIdleMetrics = `
+vllm:prefix_cache_queries_total{engine="0",model_name="Qwen4-35B-A3B"} 0.0
+vllm:prefix_cache_hits_total{engine="0",model_name="Qwen4-35B-A3B"} 0.0
+vllm:cache_config_info{block_size="128",enable_prefix_caching="True",engine="0"} 1.0
+`;
+  const enabledIdle = parseMetricsCapabilities(enabledIdleMetrics, "Qwen4-35B-A3B");
+  assert.equal(enabledIdle.capabilities.prefixCacheEnabled, true);
+  assert.ok(enabledIdle.features.includes("prefix cache"));
+  assert.equal(enabledIdle.snapshot.prefixCacheHitRate, null);
+  assert.equal(enabledIdle.snapshot.prefixCacheHitRateScope, null);
+
+  const noConfigIdle = parseMetricsCapabilities(`
+vllm:prefix_cache_queries_total{model_name="m"} 0
+vllm:prefix_cache_hits_total{model_name="m"} 0
+`, "m");
+  assert.equal(noConfigIdle.capabilities.prefixCacheEnabled, undefined);
+  assert.ok(!noConfigIdle.features.includes("prefix cache"), "Should not infer enabled from zero counters without cache_config_info");
+
+  const noConfigActive = parseMetricsCapabilities(`
+vllm:prefix_cache_queries_total{model_name="m"} 0
+vllm:prefix_cache_hits_total{model_name="m"} 0
+vllm:external_prefix_cache_queries_total{model_name="m"} 200
+vllm:external_prefix_cache_hits_total{model_name="m"} 50
+`, "m");
+  assert.equal(noConfigActive.capabilities.prefixCacheEnabled, true);
+  assert.ok(noConfigActive.features.includes("prefix cache"));
+  assert.equal(noConfigActive.snapshot.prefixCacheQueries, 200);
+  assert.equal(noConfigActive.snapshot.prefixCacheHits, 50);
+  assert.ok(Math.abs(noConfigActive.snapshot.prefixCacheHitRate - 0.25) < 1e-6);
+  assert.equal(noConfigActive.snapshot.prefixCacheHitRateScope, "cumulative");
+});
+
 test("Charts keep consistent colors without concurrency=1, widen right margin, compact X ticks, and overlay baseline", () => {
   const currentResults = [
     { batchId: 1, concurrency: 2, targetInput: 4096, inputTokens: 4100, observedPrefillThroughput: 12000, status: "success", successCount: 4 },
