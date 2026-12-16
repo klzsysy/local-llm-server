@@ -5033,8 +5033,10 @@ function resolveReasoningProfile(modelName, frameworkName, mode) {
     return profile;
   }
 
-  if (/qwen.?3|glm-4\.5|glm-z1/.test(normalized)) {
-    profile.family = /glm/.test(normalized) ? "GLM-Thinking" : "Qwen3";
+  if (/qwen.?[34]|glm-4\.5|glm-z1/.test(normalized)) {
+    profile.family = /glm/.test(normalized)
+      ? "GLM-Thinking"
+      : (/qwen.?4/.test(normalized) ? "Qwen4" : "Qwen3");
     profile.canDisable = true;
     profile.defaultState = "thinking_on";
     profile.ollamaThinkDisable = mode === "auto_off";

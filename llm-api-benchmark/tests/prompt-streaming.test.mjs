@@ -145,9 +145,34 @@ test("buildRequestBody supports realistic mode, ignore_eos, Ollama num_ctx & thi
   assert.ok(ollamaBody.options.num_ctx >= 16384 + 1024 + 512, `Expected num_ctx >= 17920, got ${ollamaBody.options.num_ctx}`);
   assert.ok(ollamaBody.options.num_ctx <= 32768);
 
-  // DeepSeek V3.1 on vLLM & gpt-oss
+  // DeepSeek V3.1 on vLLM & gpt-oss & Qwen4
   assert.equal(resolveReasoningProfile("DeepSeek-V3.1", "vLLM", "auto_off").requestPatch.chat_template_kwargs?.thinking, false);
   assert.equal(resolveReasoningProfile("gpt-oss-120b", "vLLM", "auto_off").requestPatch.reasoning_effort, "low");
+
+  const qwen4Profile = resolveReasoningProfile("Qwen4-35B-A3B", "vLLM", "auto_off");
+  assert.equal(qwen4Profile.family, "Qwen4");
+  assert.equal(qwen4Profile.canDisable, true);
+  assert.equal(qwen4Profile.requestPatch.chat_template_kwargs?.enable_thinking, false);
+
+  const qwen4ResponsesBody = buildRequestBody(
+    {
+      endpointProfile: "openai_responses",
+      completionEndpoint: "/v1/responses",
+      manualModel: "Qwen4-35B-A3B",
+      targetOutput: 2048,
+      temperature: 0,
+      strictComparable: true,
+      reasoningMode: "auto_off",
+      cacheBustMode: "on",
+      ignoreEosMode: "auto",
+      extraBodyText: ""
+    },
+    realisticPrompt,
+    { frameworkName: "vLLM 0.33.0.dev0", isVllm: true }
+  );
+  assert.equal(qwen4ResponsesBody.chat_template_kwargs?.enable_thinking, false);
+  assert.equal(qwen4ResponsesBody.ignore_eos, true);
+  assert.equal(qwen4ResponsesBody.max_output_tokens, 2048);
 });
 
 test("extractTextParts parses reasoning_content even when content is empty string", () => {
